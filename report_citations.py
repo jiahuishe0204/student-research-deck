@@ -24,6 +24,20 @@ def figure_display_label(figure):
     return "Figure " + match.group(1)
 
 
+def _source_url(source):
+    url = source.get("url")
+    if isinstance(url, str) and url.startswith("https://"):
+        return url
+    provenance = source.get("source_records")
+    if isinstance(provenance, list):
+        for record in provenance:
+            if isinstance(record, dict):
+                url = record.get("url")
+                if isinstance(url, str) and url.startswith("https://"):
+                    return url
+    return ""
+
+
 def render_linked_report(markdown, evidence_records, source_records, figure_recommendations=None, figure_records=None):
     """Replace internal evidence IDs with clickable source citations.
 
@@ -40,12 +54,13 @@ def render_linked_report(markdown, evidence_records, source_records, figure_reco
         if not evidence:
             raise ValueError("报告引用了未保存的证据 " + evidence_id)
         source_id = evidence.get("source_id")
-        source = source_by_id.get(source_id)
-        if not source or not str(source.get("url") or "").startswith("https://"):
-            raise ValueError("报告证据缺少可点击的来源网址 " + str(source_id))
         if source_id not in numbered:
-            numbered[source_id] = len(numbered) + 1
-        return "[%d](%s)" % (numbered[source_id], source["url"])
+            source = source_by_id.get(source_id, {})
+            url = _source_url(source)
+            if not url:
+                raise ValueError("报告证据缺少可点击的来源网址 " + str(source_id))
+            numbered[source_id] = (len(numbered) + 1, url)
+        return "[%d](%s)" % numbered[source_id]
 
     if re.search(r"(?m)^#{1,3}\s*参考文献\s*$", markdown):
         raise ValueError("模型草稿自带参考文献表，无法安全生成确定性列表")
@@ -94,7 +109,7 @@ def render_linked_report(markdown, evidence_records, source_records, figure_reco
         rendered = rendered.rstrip() + "\n\n## 推荐配图\n\n" + "\n".join(figure_lines)
 
     references = []
-    for source_id, number in sorted(numbered.items(), key=lambda item: item[1]):
+    for source_id, (number, url) in numbered.items():
         source = source_by_id[source_id]
         authors = [str(item).strip().rstrip(".") for item in (source.get("authors") or []) if str(item).strip()]
         author_text = ", ".join(authors[:6]) + (", et al." if len(authors) > 6 else ".") if authors else "Author unavailable."
@@ -105,5 +120,5 @@ def render_linked_report(markdown, evidence_records, source_records, figure_reco
         issue = str(source.get("issue") or "").strip()
         pages = str(source.get("pages") or "").strip()
         locator = year + (";" + volume if volume else "") + ("(" + issue + ")" if issue else "") + (":" + pages if pages else "") + "."
-        references.append("[%d] %s %s %s %s %s" % (number, author_text, title, journal, locator, source["url"]))
+        references.append("[%d] %s %s %s %s %s" % (number, author_text, title, journal, locator, url))
     return rendered.rstrip() + "\n\n## 参考文献\n\n" + "\n".join(references) + "\n"
