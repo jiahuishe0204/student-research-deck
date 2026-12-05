@@ -19,6 +19,35 @@ class ReportCitationTests(unittest.TestCase):
         self.assertIn("[1] Li A, Zhang B. Trial title. J Clin Oncol. 2026;44:1-9.", rendered)
         self.assertIn("## 参考文献", rendered)
 
+    def test_missing_top_level_url_uses_first_https_provenance_url(self):
+        source = self.sources[0]
+        del source["url"]
+        source["source_records"] = [
+            None,
+            {"url": "http://example.org/article"},
+            {"url": "https://example.org/provenance"},
+            {"url": "https://example.org/later"},
+        ]
+        rendered = render_linked_report("研究发现[EV::S1::001]。", self.evidence, self.sources)
+        body, references = rendered.split("## 参考文献")
+        self.assertIn("[1](https://example.org/provenance)", body)
+        self.assertTrue(references.rstrip().endswith(" https://example.org/provenance"))
+
+    def test_no_https_provenance_url_refuses_customer_delivery(self):
+        source = self.sources[0]
+        source["url"] = "http://example.org/article"
+        source["source_records"] = [{"url": None}, {"url": "http://example.org/provenance"}]
+        self.sources.append({"source_id": "S2", "url": "https://example.org/unrelated"})
+        with self.assertRaisesRegex(ValueError, "报告证据缺少可点击的来源网址 S1"):
+            render_linked_report("研究发现[EV::S1::001]。", self.evidence, self.sources)
+
+    def test_top_level_url_takes_precedence_over_provenance(self):
+        self.sources[0]["source_records"] = [{"url": "https://example.org/provenance"}]
+        rendered = render_linked_report("研究发现[EV::S1::001]。", self.evidence, self.sources)
+        body, references = rendered.split("## 参考文献")
+        self.assertIn("[1](https://example.org/article)", body)
+        self.assertTrue(references.rstrip().endswith(" https://example.org/article"))
+
     def test_missing_evidence_refuses_customer_delivery(self):
         with self.assertRaisesRegex(ValueError, "未保存的证据"):
             render_linked_report("错误引用[EV::S2::001]。", self.evidence, self.sources)
