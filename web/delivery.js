@@ -226,7 +226,7 @@ function currentMarkdown() {
   return `# 引用与图源\n\n${state.sources.map(source => `- ${source.kind}｜${source.label}：${source.url}`).join('\n')}\n`;
 }
 function artifactInfo(kind) {
-  const topic = (state.report.match(/^#\s+(.+)$/m) || [])[1] || state.topic || '调研主题';
+  const topic = state.topic || (state.production ? state.taskId : (state.report.match(/^#\s+(.+)$/m) || [])[1]) || '调研主题';
   const safeTopic = topic.replace(/[\\/:*?"<>|]/g, '-').trim();
   return { content: kind === 'report' ? state.report : state.slides, title: `${safeTopic}-${kind === 'report' ? '调研报告' : 'PPT内容包'}` };
 }
@@ -258,8 +258,8 @@ function printArtifactAsPdf(kind) {
 }
 function downloadArtifact(kind, format) {
   const artifact = artifactInfo(kind);
-  if (format === 'markdown' && state.production) {
-    requestPrivateDownload(kind === 'report' ? 'report' : 'ppt_content', `${artifact.title}.md`)
+  if (format === 'markdown' && state.production && kind === 'report') {
+    requestPrivateDownload('report', `${artifact.title}.md`)
       .catch(error => { byId('action-feedback').textContent = error.message; });
   } else if (format === 'markdown') downloadText(artifact.content, `${artifact.title}.md`);
   else if (format === 'html') downloadHtml(kind);
