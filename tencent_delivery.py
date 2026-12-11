@@ -116,9 +116,10 @@ class TencentSesMailer:
 
 
 class TencentCosArtifactStore:
-    def __init__(self, client, bucket):
+    def __init__(self, client, bucket, session_token=None):
         self.client = client
         self.bucket = bucket
+        self._session_token = session_token
 
     @classmethod
     def from_config(cls, config):  # pragma: no cover - exercised in cloud smoke test
@@ -126,7 +127,7 @@ class TencentCosArtifactStore:
         cos_config = CosConfig(Region=config.cos_region, SecretId=config.cos_secret_id,
                                SecretKey=config.cos_secret_key,
                                Token=config.cos_session_token or None, Scheme="https")
-        return cls(CosS3Client(cos_config), config.cos_bucket)
+        return cls(CosS3Client(cos_config), config.cos_bucket, config.cos_session_token or None)
 
     def upload(self, key, body, content_type):
         _valid_key(key)
@@ -150,9 +151,12 @@ class TencentCosArtifactStore:
             raise ValueError("下载链接有效期必须为30—600秒")
         safe_name = re.sub(r"[\r\n\\/]+", "_", str(filename)).strip()[:100] or "delivery"
         disposition = "attachment; filename*=UTF-8''%s" % quote(safe_name, safe="._-")
+        params = {"response-content-disposition": disposition}
+        if self._session_token:
+            params["x-cos-security-token"] = self._session_token
         return self.client.get_presigned_download_url(
             Bucket=self.bucket, Key=key,
-            Params={"response-content-disposition": disposition},
+            Params=params,
             Expired=int(expires_seconds),
         )
 
