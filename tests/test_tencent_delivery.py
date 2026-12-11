@@ -93,6 +93,26 @@ class TencentDeliveryTests(unittest.TestCase):
         self.assertEqual(client.deletes[0]["Key"], saved.key)
         self.assertEqual(store.stat(saved.key)["encryption"], "AES256")
 
+    def test_cos_presign_from_config_includes_session_token_only_when_set(self):
+        sdk = ModuleType("qcloud_cos")
+        sdk.CosConfig = SimpleNamespace
+        for session_token in ("dummy-session-token", ""):
+            with self.subTest(temporary=bool(session_token)):
+                client = FakeCos()
+                sdk.CosS3Client = lambda config: client
+                config = SimpleNamespace(cos_region="ap-guangzhou", cos_secret_id="dummy-id",
+                                         cos_secret_key="dummy-key", cos_bucket="bucket-123",
+                                         cos_session_token=session_token)
+                with patch.dict(sys.modules, {"qcloud_cos": sdk}):
+                    store = TencentCosArtifactStore.from_config(config)
+                    store.signed_download("deliveries/TASK_12345678/ART_12345678.pdf", "report.pdf")
+                params = client.signed["Params"]
+                self.assertIn("response-content-disposition", params)
+                if session_token:
+                    self.assertEqual(params["x-cos-security-token"], session_token)
+                else:
+                    self.assertNotIn("x-cos-security-token", params)
+
     def test_cos_rejects_public_or_oversized_inputs(self):
         store = TencentCosArtifactStore(FakeCos(), "bucket-123")
         with self.assertRaises(ValueError): store.upload("public/report.pdf", b"x", "application/pdf")
