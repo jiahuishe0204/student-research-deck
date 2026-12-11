@@ -1,6 +1,9 @@
 import json
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+from delivery_control import DeliveryAccessError, issue_download
 
 from delivery_repository import FreeEntitlementUnavailable, PostgresDeliveryRepository
 
@@ -148,13 +151,44 @@ class DeliveryRepositoryTests(unittest.TestCase):
             repo.fail_task_and_release_free_entitlement(task_id="TASK-1",failure_code="worker_timeout")
 
     def test_authorization_is_owner_bound_and_expiry_bound(self):
-        db=Connection([(None,)])
+        db=Connection([None])
         repo=PostgresDeliveryRepository(db,"https://example.com")
-        repo.authorized_artifact(user_id="u",task_id="t",artifact_id="a",now="now")
-        sql=db.c.calls[0][0]
+        self.assertIsNone(repo.authorized_artifact(user_id="u",task_id="t",artifact_id="a",now="now"))
+        sql, params=db.c.calls[0]
         self.assertIn("t.user_id=%s",sql)
+        self.assertIn("t.task_id=%s",sql)
+        self.assertIn("a.artifact_id=%s",sql)
+        self.assertIn("a.status='published'",sql)
         self.assertIn("a.expires_at>%s",sql)
         self.assertIn("a.downloadable=TRUE",sql)
+        self.assertEqual(params,("u","t","a","now"))
+
+    def test_authorized_download_preserves_database_timestamp_for_signing(self):
+        now=datetime(2026,12,11,tzinfo=timezone.utc)
+        expiry=now+timedelta(minutes=5)
+        artifact_id=UUID("00000000-0000-0000-0000-000000000001")
+        key="deliveries/t/report.pdf"
+        db=Connection([(artifact_id,key,"published",True,expiry)])
+        repo=PostgresDeliveryRepository(db,"https://example.com")
+        class Store:
+            def signed_download_before(self,*args):
+                self.args=args
+                return "signed"
+        store=Store()
+        self.assertEqual(issue_download(repo,store,user_id="u",task_id="t",artifact_id=str(artifact_id),
+                                        filename="report.pdf",now=now),"signed")
+        self.assertEqual(store.args,(key,"report.pdf",expiry,now))
+        self.assertIsInstance(store.args[2],datetime)
+        sql,params=db.c.calls[0]
+        self.assertNotIn("jsonb_build_object",sql.lower())
+        self.assertIn("a.expires_at",sql)
+        self.assertEqual(params,("u","t",str(artifact_id),now))
+
+    def test_missing_authorized_artifact_does_not_reach_signing(self):
+        repo=PostgresDeliveryRepository(Connection([None]),"https://example.com")
+        now=datetime(2026,12,11,tzinfo=timezone.utc)
+        with self.assertRaises(DeliveryAccessError):
+            issue_download(repo,object(),user_id="u",task_id="t",artifact_id="a",filename="x",now=now)
 
     def test_expiry_claim_disables_before_cos_worker(self):
         db=Connection([("a1","tok"), ("a2","tok")])
