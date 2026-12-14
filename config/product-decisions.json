@@ -1,6 +1,6 @@
 {
-  "schema_version": "1.3.0",
-  "updated_at": "2026-10-26",
+  "schema_version": "1.4.0",
+  "updated_at": "2026-12-14",
   "authority": "User-confirmed product decisions. Changes require explicit user approval.",
   "source_document": "docs/免登录浏览与首次免费体验-产品工程决策框架.md",
   "decisions": {
@@ -16,6 +16,7 @@
     "email_code_validity_minutes": 10,
     "anonymous_draft_storage": "browser_memory_only",
     "free_entitlement": "one_complete_fast_delivery",
+    "owner_unlimited_fast_access": "server_allowlisted_verified_email_unlimited_fast_tasks",
     "eligibility_control": "verified_email_only",
     "deployment_origin": "same_origin_frontend_and_api",
     "internal_test_application_platform": "tencent_edgeone_free_tier",

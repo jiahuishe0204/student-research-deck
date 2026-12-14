@@ -46,6 +46,34 @@ class ProductionTaskQueueTests(unittest.TestCase):
         self.assertTrue(any("INSERT INTO research_task_jobs" in sql for sql in statements))
         self.assertEqual(connection.commits, 1)
 
+    def test_owner_fast_lane_skips_one_time_entitlement_without_mutating_it(self):
+        connection = Connection([])
+        task = PostgresTaskQueue(
+            connection, owner_unlimited_fast_user_ids={"owner-user"}
+        ).create_task(user_id="owner-user", topic="CRISPR diagnostics", tier="fast")
+        statements = [sql for sql, _ in connection.cursor_value.calls]
+        self.assertEqual(task["status"], "queued")
+        self.assertFalse(any("free_entitlements" in sql for sql in statements))
+        self.assertEqual(connection.commits, 1)
+
+    def test_owner_lane_does_not_bypass_deep_tier_entitlement(self):
+        connection = Connection([("consumed",)])
+        with self.assertRaises(FreeEntitlementUnavailable):
+            PostgresTaskQueue(
+                connection, owner_unlimited_fast_user_ids={"owner-user"}
+            ).create_task(user_id="owner-user", topic="CRISPR diagnostics", tier="deep")
+        self.assertEqual(connection.rollbacks, 1)
+
+    def test_owner_fast_lane_can_retry_without_claiming_existing_entitlement(self):
+        connection = Connection([("failed", "P2", "fast"), ("job-1", "permanent_failed")])
+        result = PostgresTaskQueue(
+            connection, owner_unlimited_fast_user_ids={"owner-user"}
+        ).retry_failed_task(user_id="owner-user", task_id="TASK-1")
+        statements = [sql for sql, _ in connection.cursor_value.calls]
+        self.assertEqual(result["status"], "queued")
+        self.assertFalse(any("free_entitlements" in sql for sql in statements))
+        self.assertEqual(connection.commits, 1)
+
     def test_create_task_without_entitlement_fails_without_partial_write(self):
         connection = Connection([None])
         with self.assertRaises(FreeEntitlementUnavailable):
@@ -115,7 +143,7 @@ class ProductionTaskQueueTests(unittest.TestCase):
 
     def test_retry_failed_task_requeues_only_the_failed_checkpoint(self):
         connection = Connection([
-            ("failed", "P6"), ("job-p6", "permanent_failed"), ("available", None),
+            ("failed", "P6", "fast"), ("job-p6", "permanent_failed"), ("available", None),
         ])
         result = PostgresTaskQueue(connection).retry_failed_task(user_id="u1", task_id="TASK-1")
         self.assertEqual(result, {"task_id": "TASK-1", "status": "queued", "current_stage": "P6"})
@@ -127,7 +155,7 @@ class ProductionTaskQueueTests(unittest.TestCase):
         self.assertEqual(connection.commits, 1)
 
     def test_retry_failed_task_rejects_a_nonfailed_task(self):
-        connection = Connection([("running", "P6")])
+        connection = Connection([("running", "P6", "fast")])
         with self.assertRaises(TaskNotRetryable):
             PostgresTaskQueue(connection).retry_failed_task(user_id="u1", task_id="TASK-1")
         self.assertEqual(connection.rollbacks, 1)
@@ -160,7 +188,7 @@ class ProductionTaskQueueTests(unittest.TestCase):
 
     def test_retry_failed_task_requeues_only_the_failed_checkpoint(self):
         connection = Connection([
-            ("failed", "P6"), ("job-p6", "permanent_failed"), ("available", None),
+            ("failed", "P6", "fast"), ("job-p6", "permanent_failed"), ("available", None),
         ])
         result = PostgresTaskQueue(connection).retry_failed_task(user_id="u1", task_id="TASK-1")
         self.assertEqual(result, {"task_id": "TASK-1", "status": "queued", "current_stage": "P6"})
@@ -172,7 +200,7 @@ class ProductionTaskQueueTests(unittest.TestCase):
         self.assertEqual(connection.commits, 1)
 
     def test_retry_failed_task_rejects_a_nonfailed_task(self):
-        connection = Connection([("running", "P6")])
+        connection = Connection([("running", "P6", "fast")])
         with self.assertRaises(TaskNotRetryable):
             PostgresTaskQueue(connection).retry_failed_task(user_id="u1", task_id="TASK-1")
         self.assertEqual(connection.rollbacks, 1)

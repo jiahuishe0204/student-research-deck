@@ -39,6 +39,14 @@ class TencentDeploymentManifestTests(unittest.TestCase):
         self.assertNotIn("EDGEONE_GATEWAY_SECRET",worker["environment"])
         self.assertFalse(any(item.get("trigger",{}).get("type")=="api-gateway" for item in manifest["functions"]))
 
+    def test_owner_allowlist_is_scoped_to_the_task_api(self):
+        manifest=json.loads((ROOT/"deploy/tencent/functions.template.json").read_text())
+        functions={item["name"]:item for item in manifest["functions"]}
+        self.assertIn("OWNER_UNLIMITED_FAST_EMAILS",functions["research-task-api"]["environment"])
+        for name,item in functions.items():
+            if name != "research-task-api":
+                self.assertNotIn("OWNER_UNLIMITED_FAST_EMAILS",item["environment"])
+
     def test_no_manifest_contains_secret_values(self):
         text=(ROOT/"deploy/tencent/functions.template.json").read_text()
         self.assertNotIn("SecretId",text)

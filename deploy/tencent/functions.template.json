@@ -44,7 +44,7 @@
       "memory_mb": 256,
       "timeout_seconds": 15,
       "role": "database-task-role",
-      "environment": ["DATABASE_URL", "IDENTITY_SECRET", "PUBLIC_ORIGIN", "EDGEONE_GATEWAY_SECRET", "PREAUTH_INTENT_SIGNING_SECRET"]
+      "environment": ["DATABASE_URL", "IDENTITY_SECRET", "PUBLIC_ORIGIN", "EDGEONE_GATEWAY_SECRET", "PREAUTH_INTENT_SIGNING_SECRET", "OWNER_UNLIMITED_FAST_EMAILS"]
     },
     {
       "name": "research-task-worker",

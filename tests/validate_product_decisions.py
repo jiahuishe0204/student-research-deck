@@ -19,6 +19,7 @@ EXPECTED = {
     "email_code_validity_minutes": 10,
     "anonymous_draft_storage": "browser_memory_only",
     "free_entitlement": "one_complete_fast_delivery",
+    "owner_unlimited_fast_access": "server_allowlisted_verified_email_unlimited_fast_tasks",
     "eligibility_control": "verified_email_only",
     "deployment_origin": "same_origin_frontend_and_api",
     "internal_test_application_platform": "tencent_edgeone_free_tier",
@@ -45,7 +46,7 @@ EXPECTED = {
 
 def main():
     payload = json.loads(DECISIONS_PATH.read_text(encoding="utf-8"))
-    assert payload.get("schema_version") == "1.3.0"
+    assert payload.get("schema_version") == "1.4.0"
     assert payload.get("decisions") == EXPECTED, "confirmed product decisions changed without updating their contract"
     source = ROOT / payload["source_document"]
     assert source.is_file(), "decision source document is missing"

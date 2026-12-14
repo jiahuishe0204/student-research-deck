@@ -25,8 +25,11 @@ def _json(value):
 
 
 class PostgresTaskQueue:
-    def __init__(self, connection):
+    def __init__(self, connection, *, owner_unlimited_fast_user_ids=()):
         self.connection = connection
+        self.owner_unlimited_fast_user_ids = frozenset(
+            str(user_id) for user_id in owner_unlimited_fast_user_ids
+        )
 
     def create_task(self, *, user_id, topic, tier, confirmed_intent=None):
         topic = str(topic or "").strip()
@@ -40,37 +43,40 @@ class PostgresTaskQueue:
         task_id = "TASK-" + uuid.uuid4().hex[:12]
         job_id = str(uuid.uuid4())
         cursor = self.connection.cursor()
+        owner_fast_access = tier == "fast" and str(user_id) in self.owner_unlimited_fast_user_ids
         try:
-            # Self-heal a missing row only for accounts with no task history.
-            # ON CONFLICT deliberately leaves reserved/consumed state intact.
-            cursor.execute(
-                """INSERT INTO free_entitlements(user_id,state,updated_at)
-                     SELECT %s,'available',CURRENT_TIMESTAMP
-                      WHERE NOT EXISTS (
-                          SELECT 1 FROM research_tasks WHERE user_id=%s
-                      )
-                     ON CONFLICT(user_id) DO NOTHING""",
-                (str(user_id), str(user_id)),
-            )
-            cursor.execute(
-                """SELECT state FROM free_entitlements WHERE user_id=%s FOR UPDATE""",
-                (str(user_id),),
-            )
-            row = cursor.fetchone()
-            if not row or row[0] != "available":
-                raise FreeEntitlementUnavailable("当前账户没有可用的首次免费资格")
-            cursor.execute(
+            if not owner_fast_access:
+                # Self-heal a missing row only for accounts with no task history.
+                # ON CONFLICT deliberately leaves reserved/consumed state intact.
+                cursor.execute(
+                    """INSERT INTO free_entitlements(user_id,state,updated_at)
+                         SELECT %s,'available',CURRENT_TIMESTAMP
+                          WHERE NOT EXISTS (
+                              SELECT 1 FROM research_tasks WHERE user_id=%s
+                          )
+                         ON CONFLICT(user_id) DO NOTHING""",
+                    (str(user_id), str(user_id)),
+                )
+                cursor.execute(
+                    """SELECT state FROM free_entitlements WHERE user_id=%s FOR UPDATE""",
+                    (str(user_id),),
+                )
+                row = cursor.fetchone()
+                if not row or row[0] != "available":
+                    raise FreeEntitlementUnavailable("当前账户没有可用的首次免费资格")
+                cursor.execute(
                 """INSERT INTO research_tasks
                        (task_id,user_id,topic,tier,status,current_stage,expires_at)
                      VALUES (%s,%s,%s,%s,'queued','P1',CURRENT_TIMESTAMP + INTERVAL '7 days')""",
                 (task_id, str(user_id), topic, tier),
             )
-            cursor.execute(
-                """UPDATE free_entitlements SET state='reserved',task_id=%s,updated_at=CURRENT_TIMESTAMP
-                     WHERE user_id=%s AND state='available'""",
-                (task_id, str(user_id)),
-            )
-            if confirmed_intent is None:
+            if not owner_fast_access:
+                cursor.execute(
+                    """UPDATE free_entitlements SET state='reserved',task_id=%s,updated_at=CURRENT_TIMESTAMP
+                         WHERE user_id=%s AND state='available'""",
+                    (task_id, str(user_id)),
+                )
+                if confirmed_intent is None:
                 cursor.execute(
                     """INSERT INTO research_task_jobs
                            (job_id,task_id,job_key,stage,status,payload)
@@ -148,7 +154,7 @@ class PostgresTaskQueue:
         cursor = self.connection.cursor()
         try:
             cursor.execute(
-                """SELECT status,current_stage FROM research_tasks
+                """SELECT status,current_stage,tier FROM research_tasks
                      WHERE task_id=%s AND user_id=%s FOR UPDATE""",
                 (str(task_id), str(user_id)),
             )
@@ -171,24 +177,26 @@ class PostgresTaskQueue:
             if not job:
                 raise TaskNotRetryable("该阶段没有可安全重试的失败作业")
 
-            cursor.execute(
-                """SELECT state,task_id FROM free_entitlements WHERE user_id=%s FOR UPDATE""",
-                (str(user_id),),
-            )
-            entitlement = cursor.fetchone()
-            if entitlement:
-                state, reserved_task = entitlement
-                if state == "available" and not reserved_task:
-                    cursor.execute(
-                        """UPDATE free_entitlements SET state='reserved',task_id=%s,
-                                  updated_at=CURRENT_TIMESTAMP
-                             WHERE user_id=%s AND state='available' AND task_id IS NULL""",
-                        (str(task_id), str(user_id)),
-                    )
-                elif not (state == "reserved" and str(reserved_task) == str(task_id)):
-                    raise FreeEntitlementUnavailable("账号的首次免费资格当前不可用于恢复此任务")
-
-            cursor.execute(
+            owner_fast_access = task[2] == "fast" and str(user_id) in self.owner_unlimited_fast_user_ids
+            if not owner_fast_access:
+                cursor.execute(
+                    """SELECT state,task_id FROM free_entitlements WHERE user_id=%s FOR UPDATE""",
+                    (str(user_id),),
+                )
+                entitlement = cursor.fetchone()
+                if entitlement:
+                    state, reserved_task = entitlement
+                    if state == "available" and not reserved_task:
+                        cursor.execute(
+                            """UPDATE free_entitlements SET state='reserved',task_id=%s,
+                                      updated_at=CURRENT_TIMESTAMP
+                                 WHERE user_id=%s AND state='available' AND task_id IS NULL""",
+                            (str(task_id), str(user_id)),
+                        )
+                    elif not (state == "reserved" and str(reserved_task) == str(task_id)):
+                        raise FreeEntitlementUnavailable("账号的首次免费资格当前不可用于恢复此任务")
+    
+                cursor.execute(
                 """UPDATE research_task_jobs
                       SET status='pending',attempt=0,result=NULL,error_code=NULL,
                           available_at=CURRENT_TIMESTAMP,lease_token=NULL,lease_until=NULL,
