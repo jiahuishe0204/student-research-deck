@@ -392,7 +392,7 @@ document.addEventListener('click',async event=>{
     currentSources=response.sources||currentSources;
     currentSearchQueries=response.queries||currentSearchQueries;
     currentScreening=response.data;
-    await persistStage('P2','search_finalized',{records:currentSources,errors:[],queries:currentSearchQueries},'sources',true);
+    await persistStage('P2','search_finalized',{records:currentSources,errors:response.errors||[],queries:currentSearchQueries},'sources',true);
     await persistStage('P3','screening_completed',currentScreening,'screening',true);
     renderScreening(response.data,response.usage);
     await refreshTaskUsage().catch(()=>{});

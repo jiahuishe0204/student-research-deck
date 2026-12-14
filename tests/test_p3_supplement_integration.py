@@ -115,7 +115,8 @@ class SupplementIntegrationTests(unittest.TestCase):
                 "P3": [{**screen_job, "status": "succeeded", "result": result}],
                 "P4": [{**job, "status": "succeeded", "result": {"data": {
                     "source_id": job["payload"]["source_record"]["source_id"],
-                    "evidence_records": [{"evidence_id": "ev:" + job["job_key"]}],
+                    "evidence_records": [{"evidence_id": "ev:" + job["job_key"],
+                                          "source_id": job["payload"]["source_record"]["source_id"]}],
                 }}} for job in queued.enqueued],
             }
             self.assertEqual(advance(queued, queued.enqueued[-1], {"data": {}}, root=Path(".")), "P5")

@@ -376,6 +376,8 @@ class AppHandler(SimpleHTTPRequestHandler):
                 queries = body.get("queries") or []
                 if not isinstance(queries, list) or any(not isinstance(query, str) for query in queries):
                     raise ValueError("已有检索式必须是字符串列表")
+                prior_search = self.server.task_store.get_task(task_id)["artifacts"].get("sources", {}).get("data", {})
+                prior_errors = prior_search.get("errors", [])
                 output, usage, candidates, search_update = screen_sources_with_quality(
                     self.server.workflow, topic, plan, candidates, tier,
                     queries=queries, supplement=body.get("supplement", True),
@@ -383,13 +385,15 @@ class AppHandler(SimpleHTTPRequestHandler):
                 if search_update:
                     search_update["topic"] = topic
                     search_update["records"] = candidates
+                    search_update["errors"] = prior_errors + search_update["errors"]
                     self.server.task_store.record_event(task_id, "P2", "supplemental_search_completed", search_update, "sources")
                 else:
                     self.server.task_store.record_event(task_id, "P2", "source_search_completed",
-                        {"topic": topic, "records": candidates, "queries": queries, "errors": []}, "sources")
+                        {"topic": topic, "records": candidates, "queries": queries, "errors": prior_errors}, "sources")
                 self.server.task_store.record_event(task_id, "P3", "screening_and_quality_checked", output, "screening")
                 self.send_json(HTTPStatus.OK, {"data": output, "usage": usage, "sources": candidates,
-                                                "queries": search_update["queries"] if search_update else queries})
+                                                "queries": search_update["queries"] if search_update else queries,
+                                                "errors": search_update["errors"] if search_update else prior_errors})
                 return
             if path == "/api/reassess-sources":
                 artifacts = self.server.task_store.get_task(task_id)["artifacts"]
