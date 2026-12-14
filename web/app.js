@@ -4,6 +4,7 @@ const submitButton=form.querySelector('.primary'),serviceStatus=$('#service-stat
 const healthTimeoutMs=12000; // The gateway allows its upstream health check up to 10 seconds.
 let runtimeMode='pending';
 let currentIntent=null,currentPlan=null,currentTopic='',currentTier='fast',selectedDirection=null,currentSources=[],currentScreening=null,currentEvidenceGroups=[],currentReport=null,currentPpt=null,currentTaskId=null,currentTaskToken=null,taskPaused=false;
+let currentSearchQueries=[];
 const taskSessionKey='research-delivery.active-task.v1';
 const productionTaskKey='research-delivery.production-task.v1',csrfKey='research_csrf_token',pendingTopicKey='research-delivery.pending-topic.v1',pendingTierKey='research-delivery.pending-tier.v1';
 const productionAuthChannel=typeof BroadcastChannel==='function'?new BroadcastChannel('research-delivery-auth'):null;
@@ -376,6 +377,7 @@ document.addEventListener('click',async event=>{
 });
 
 function renderSources(data){
+  currentSearchQueries=data.queries||[];
   const cards=data.records.map((item,index)=>`<article class="evidence-card"><div><span class="evidence-id">S${String(index+1).padStart(2,'0')}</span><span>${escapeHtml(item.source)} · ${escapeHtml(item.year||'年份未知')}</span></div><h4>${escapeHtml(item.title||'无标题')}</h4><p>${escapeHtml((item.abstract||'暂无摘要').slice(0,260))}${(item.abstract||'').length>260?'…':''}</p><footer><span>${escapeHtml(item.access)}</span><span>${escapeHtml((item.also_found_in||[]).join(' / '))}</span><a href="${escapeHtml(item.url)}" target="_blank" rel="noopener">查看原始记录</a></footer></article>`).join('');
   const failures=data.errors.length?`<p class="source-warning">部分来源暂时失败：${escapeHtml(data.errors.map(item=>item.source).join('、'))}。其他来源结果仍可用。智慧芽 MCP 专利来源以本次实际调用并成功返回的记录为准。</p>`:'';
   $('#retrieval-output').innerHTML=`<div class="retrieval-head"><h3>首批真实资料</h3><span>${data.records.length} 条去重记录</span></div><p class="source-notice">来源元数据仅用于调研与引用核验。智慧芽 MCP 专利信息只在本次实际调用并成功返回后纳入，且不作为论文科学结论的直接证据；PubMed 摘要可能受版权保护，请遵守 <a href="https://www.ncbi.nlm.nih.gov/About/disclaimer.html" target="_blank" rel="noopener">NCBI 声明</a>。</p>${failures}${cards||'<p class="empty-plan">没有找到可用记录，需要调整检索式。</p>'}${data.records.length?'<button class="primary screen-button" id="start-screening">筛选真正有用的资料 <span>→</span></button><div id="screening-output"></div>':''}`;
@@ -385,7 +387,16 @@ document.addEventListener('click',async event=>{
   const button=event.target.closest('#start-screening');if(!button)return;
   setBusy(button,true,'正在判断相关性与证据类型… <span>·</span>');
   const output=$('#screening-output');output.innerHTML='<p class="empty-plan">系统只判断当前候选，不会凭空新增来源…</p>';
-  try{const response=await request('/api/screen',{topic:currentTopic,tier:currentTier,plan:currentPlan,candidates:currentSources,queries:[],supplement:true});currentSources=response.sources||currentSources;currentScreening=response.data;await persistStage('P2','search_finalized',{records:currentSources,errors:[],queries:[]},'sources',true);await persistStage('P3','screening_completed',currentScreening,'screening',true);renderScreening(response.data,response.usage);await refreshTaskUsage().catch(()=>{});}
+  try{
+    const response=await request('/api/screen',{topic:currentTopic,tier:currentTier,plan:currentPlan,candidates:currentSources,queries:currentSearchQueries,supplement:true});
+    currentSources=response.sources||currentSources;
+    currentSearchQueries=response.queries||currentSearchQueries;
+    currentScreening=response.data;
+    await persistStage('P2','search_finalized',{records:currentSources,errors:[],queries:currentSearchQueries},'sources',true);
+    await persistStage('P3','screening_completed',currentScreening,'screening',true);
+    renderScreening(response.data,response.usage);
+    await refreshTaskUsage().catch(()=>{});
+  }
   catch(exc){output.innerHTML=`<p class="error-card">${escapeHtml(exc.message)}</p>`;}
   finally{setBusy(button,false,'重新筛选 <span>↻</span>');}
 });

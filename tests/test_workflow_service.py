@@ -234,6 +234,30 @@ class WorkflowServiceTests(unittest.TestCase):
         self.assertEqual(output["summary"]["reserve_count"], 1)
         self.assertEqual(usage["total_tokens"], 30)
 
+    def test_screening_cap_keeps_the_only_open_source_and_question_coverage(self):
+        def client(*args):
+            payload = args[4]
+            decisions = [{
+                "source_id": source["source_id"], "status": "keep",
+                "question_ids": ["Q2"] if source["source_id"] == "S8" else ["Q1"],
+                "intended_uses": ["methods"], "reason": "related", "priority": "high",
+                "relevance_score": 0.7 if source["source_id"] == "S8" else 0.9,
+                "evidence_type": "methods", "flags": [],
+            } for source in payload["candidate_sources"]]
+            return {"screening_version": "fixture", "topic": "methods", "decisions": decisions,
+                    "summary": {"candidate_count": 0, "keep_count": 0, "reserve_count": 0,
+                                "drop_count": 0, "open_issues": []}}, {}
+        service = WorkflowService("fixture", FakeRouter(), "system", {"P3": "screen"}, client)
+        candidates = [{"source_id": f"S{n}", "title": f"Method {n}", "abstract": "abstract",
+                       "publication_types": ["Research Article"], "access": "abstract"}
+                      for n in range(9)]
+        candidates[-1].update(access="full_text", full_text="readable methods")
+        output, _ = service.screen_sources("methods", {"questions": [
+            {"question_id": "Q1"}, {"question_id": "Q2"},
+        ]}, candidates)
+        self.assertEqual(output["summary"]["keep_count"], 8)
+        self.assertEqual(next(item["status"] for item in output["decisions"] if item["source_id"] == "S8"), "keep")
+
     def test_screen_sources_drops_harmless_notes_without_retry(self):
         calls = []
 

@@ -59,7 +59,7 @@ def retrieve_sources(topic, plan, tier, *, root):
             except Exception as exc:
                 batches.append({"query": "Patsnap: " + query, "records": [],
                                 "errors": [{"source": "Patsnap", "error": type(exc).__name__}]})
-    result = merge_search_results(batches, 24 if tier == "deep" else 12)
+    result = merge_search_results(batches, 24 if tier == "deep" else 12, distribute=True)
     result["topic"] = topic
     return result
 
@@ -106,6 +106,7 @@ def advance(queue, job, result, *, root, publisher=None):
         p1 = _one(queue, task_id, "P1")
         p2 = _one(queue, task_id, "P2")
         p3 = _one(queue, task_id, "P3", "P3:screen")
+        screened_sources = _data(p3["result"]).get("sources", p3["payload"]["sources"])
         groups = [_data(item["result"]) for item in p4_jobs]
         evidence = [record for group in groups for record in group.get("evidence_records", [])]
         figures = [record for group in groups for record in group.get("figure_records", [])]
@@ -115,7 +116,7 @@ def advance(queue, job, result, *, root, publisher=None):
             "intent": _data(p1["result"]), "plan": _data(p2["result"]),
             "evidence": evidence, "evidence_contexts": [{"source_id": group.get("source_id"),
                 "reading_scope": group.get("reading_scope")} for group in groups],
-            "figure_records": figures, "sources": p3["payload"]["sources"],
+            "figure_records": figures, "sources": screened_sources,
             "tier": p3["payload"]["tier"],
         })
         return "P5"

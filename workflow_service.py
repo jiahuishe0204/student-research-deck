@@ -13,6 +13,7 @@ from pathlib import Path
 from contracts import load_contract, validate_stage_output
 from model_client import deepseek_json
 from model_usage import ModelBudgetExceeded, ModelUsageLedger
+from research_sources import limit_screening_sources
 from report_citations import render_linked_report
 from reviewed_page_revisions import apply_reviewed_page_revisions
 from ppt_boundary_repair import repair_verified_pages
@@ -542,12 +543,8 @@ class WorkflowService:
             decisions.extend(partial["decisions"])
             open_issues.extend(partial["summary"].get("open_issues", []))
             add_usage(usage, partial_usage)
-        kept = sorted((item for item in decisions if item["status"] == "keep"), key=lambda item: (item.get("relevance_score", 0), item.get("priority") == "high"), reverse=True)
-        for item in kept[keep_max:]:
-            item["status"] = "reserve"
-            item["reason"] = (item.get("reason", "") + " 全局保留上限由程序降为备选。").strip()
         output = {"screening_version": "P3-batched-1.0", "topic": topic, "decisions": decisions, "summary": {"candidate_count": len(candidate_ids), "keep_count": 0, "reserve_count": 0, "drop_count": 0, "open_issues": list(dict.fromkeys(open_issues))}}
-        return validate_screen(output, candidate_ids, keep_max), usage
+        return limit_screening_sources(output, candidates, tier, plan), usage
 
     def extract_evidence(self, source_record, question_ids, tier="fast"):
         tier = self._tier(tier)

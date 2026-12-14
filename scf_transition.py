@@ -132,7 +132,8 @@ def plan_next_stage(connection, job: dict, result: dict):
             raise WorkerEventError("P3 结果缺少来源或筛选结果")
         source_by_id = {item.get("source_id"): item for item in sources if isinstance(item, dict) and item.get("source_id")}
         jobs = []
-        for decision in screening.get("decisions", []):
+        decisions = screening.get("decisions", []) if screening.get("quality_gate", {}).get("passed", True) else []
+        for decision in decisions:
             if not isinstance(decision, dict) or decision.get("status") != "keep":
                 continue
             source_id = decision.get("source_id")
@@ -260,14 +261,17 @@ def _insufficient_evidence_delivery(topic, screening):
     summary = screening.get("summary") if isinstance(screening, dict) else {}
     summary = summary if isinstance(summary, dict) else {}
     candidate_count = int(summary.get("candidate_count", 0) or 0)
+    keep_count = int(summary.get("keep_count", 0) or 0)
     reserve_count = int(summary.get("reserve_count", 0) or 0)
     drop_count = int(summary.get("drop_count", 0) or 0)
     issues = summary.get("open_issues", [])
     if not isinstance(issues, list):
         issues = []
-    note = "本次快速检索未得到可进一步提取、并能支持研究结论的来源。"
-    report = "# %s\n\n## 结果状态\n\n%s\n\n## 检索与筛选记录\n\n候选来源：%d 条；保留：0 条；备选：%d 条；排除：%d 条。\n\n## 证据边界\n\n因此，本交付不对研究问题作实质性科学结论，也不把缺少资料解释为阴性结果。建议检查主题范围、时间限制和可访问的资料类型后重新检索。\n\n## 待解决问题\n\n%s\n" % (
-        str(topic or "科研调研"), note, candidate_count, reserve_count, drop_count,
+    gate = screening.get("quality_gate", {})
+    issues = list(dict.fromkeys(gate.get("problems", []) + issues))
+    note = "本轮检索的来源未达到进入证据提取的要求。"
+    report = "# %s\n\n## 结果状态\n\n%s\n\n## 检索与筛选记录\n\n候选来源：%d 条；保留：%d 条；备选：%d 条；排除：%d 条。\n\n## 证据边界\n\n因此，本交付不对研究问题作实质性科学结论，也不把缺少资料解释为阴性结果。建议检查主题范围、时间限制和可访问的资料类型后重新检索。\n\n## 待解决问题\n\n%s\n" % (
+        str(topic or "科研调研"), note, candidate_count, keep_count, reserve_count, drop_count,
         "\n".join("- " + str(item) for item in issues) if issues else "- 需要进一步检索与人工复核。",
     )
     page = {
