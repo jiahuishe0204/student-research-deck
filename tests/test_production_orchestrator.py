@@ -78,10 +78,14 @@ class ProductionOrchestratorTests(unittest.TestCase):
             "P3": [
                 {"job_key": "P3:retrieve", "status": "succeeded", "payload": {}, "result": wrapped({"records": []})},
                 {"job_key": "P3:screen", "status": "succeeded",
-                 "payload": {"sources": [{"source_id": "S1"}], "tier": "fast"},
+                 "payload": {"sources": [{"source_id": "S0"}], "tier": "fast"},
                  "result": wrapped({"screening": {"decisions": []}, "sources": [{"source_id": "S1"}]})},
             ],
             "P4": [{"job_key": "P4:S1", "status": "succeeded",
+                    "payload": {"source_record": {"source_id": "S1", "url": "https://example.org/source",
+                                                  "abstract": "Article abstract",
+                                                  "full_text": "P4 article body",
+                                                  "source_records": [{"source_id": "S1", "body": "Nested article"}]}},
                     "result": wrapped({"source_id": "S1", "reading_scope": "abstract_only",
                                        "evidence_records": [{"evidence_id": "E1", "source_id": "S1"}],
                                        "figure_records": []})}],
@@ -89,7 +93,13 @@ class ProductionOrchestratorTests(unittest.TestCase):
         job = {"task_id": "TASK-1", "stage": "P4", "payload": {}}
         self.assertEqual(advance(queue, job, wrapped({}), root=Path(".")), "P5")
         self.assertEqual(queue.enqueued[0]["job_key"], "P5")
-        self.assertEqual(queue.enqueued[0]["payload"]["sources"][0]["source_id"], "S1")
+        p5 = queue.enqueued[0]
+        self.assertEqual(p5["payload"]["sources"],
+                         [{"source_id": "S1", "url": "https://example.org/source", "abstract": "Article abstract",
+                           "source_records": [{"source_id": "S1"}]}])
+        self.assertEqual(advance(queue, p5, wrapped({"report_markdown": "Report"}), root=Path(".")), "P6")
+        self.assertEqual(queue.enqueued[1]["payload"]["sources"], p5["payload"]["sources"])
+        self.assertEqual(queue.enqueued[1]["payload"]["evidence"], [{"evidence_id": "E1", "source_id": "S1"}])
 
     def test_p9_marks_task_complete(self):
         queue = Queue()
@@ -105,6 +115,22 @@ class ProductionOrchestratorTests(unittest.TestCase):
         job = {"task_id": "TASK-1", "stage": "P9", "payload": {}}
         with self.assertRaisesRegex(RuntimeError, "发布器"):
             advance(queue, job, wrapped({"final_report": {}}), root=Path("."))
+
+    def test_p9_storyline_partial_uses_private_publisher_without_second_status_update(self):
+        from workflow_validation import P9_STORYLINE_OMITTED
+
+        queue = Queue()
+        payload = {"source_records": []}
+        job = {"task_id": "TASK-1", "stage": "P9", "payload": payload}
+        delivery = {"completion_status": "partial",
+                    "omissions": [{"scope": "ppt_storyline", "claim_ids": ["CLM-0001"]}],
+                    "change_log": [{"claim_id": "CLM-0001", "action": "withheld"}],
+                    "final_ppt": {"storyline": P9_STORYLINE_OMITTED}}
+        calls = []
+        self.assertEqual(advance(queue, job, wrapped(delivery), root=Path("."),
+                                 publisher=lambda *args: calls.append(args)), "partial")
+        self.assertEqual(calls, [("TASK-1", delivery, payload)])
+        self.assertEqual(queue.completed, [])
 
 
 if __name__ == "__main__":

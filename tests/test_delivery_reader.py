@@ -268,7 +268,7 @@ class DeliveryReaderTests(unittest.TestCase):
         self.assertIn("@page{size:A4;margin:18mm 17mm}", script)
         self.assertIn("state.slidePages.map(page =>", script)
         self.assertIn(".slide-document{padding-bottom:22px;margin-bottom:30px;border-bottom:1px solid #e6e2e9;break-after:page}", script)
-        self.assertIn("完整交付文件 · 共 ${kind === 'report' ? state.reportSections.length + ' 个报告章节'", script)
+        self.assertIn("${deliveryLabel} · 共 ${kind === 'report' ? state.reportSections.length + ' 个报告章节'", script)
 
     def test_delivery_tabs_have_sliding_indicator_and_directional_content_motion(self):
         html = (WEB / "delivery.html").read_text(encoding="utf-8")

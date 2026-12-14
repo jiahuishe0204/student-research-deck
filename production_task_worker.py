@@ -2,11 +2,28 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 
-from production_orchestrator import advance, retrieve_sources
+from p9_reviewed_recovery import (
+    assemble_reviewed_p9, load_review, review_audit, verify_reviewed_transition,
+)
+from production_orchestrator import advance, recover_p9_sources, retrieve_sources
 from research_sources import screen_sources_with_quality
 from scf_stage_dispatch import dispatch_stage
+from source_catalog import citation_source, model_source
+
+
+def _p9_dispatch_job(queue, job):
+    payload = job["payload"]
+    recovered = recover_p9_sources(queue, job["task_id"], payload)
+    sources = [citation_source(source) for source in (payload.get("source_records") or [])] + recovered
+    effective_job = {**job, "payload": {**payload, "source_records": sources}}
+    if not recovered:
+        return effective_job, None
+    snapshot = json.dumps(sources, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return effective_job, hashlib.sha256(snapshot.encode("utf-8")).hexdigest()
 
 
 def _stage_result(value):
@@ -20,6 +37,10 @@ def _stage_result(value):
 
 
 def _dispatch(workflow, job, root):
+    if job["stage"] in ("P6", "P8"):
+        payload = job["payload"]
+        sources = [model_source(source) for source in payload.get("sources", [])]
+        return dispatch_stage(workflow, job["stage"], {**payload, "sources": sources})
     if job["stage"] != "P3":
         return dispatch_stage(workflow, job["stage"], job["payload"])
     payload = job["payload"]
@@ -44,6 +65,13 @@ def execute_next_job(queue, workflow, *, root=None, advance_job=advance, publish
     transition = queue.claim_transition()
     if transition is not None:
         try:
+            if transition["stage"] == "P9":
+                dispatch_transition, source_digest = _p9_dispatch_job(queue, transition)
+                if source_digest != transition["result"].get("recovered_p9_source_digest"):
+                    raise ValueError("P9 发布时的补充来源与装配快照不一致")
+                review = load_review(transition, source_digest)
+                verify_reviewed_transition(transition["result"], review)
+                transition = dispatch_transition
             publisher = publisher_factory() if transition["stage"] == "P9" and publisher_factory else None
             next_stage = advance_job(queue, transition, transition["result"],
                                      root=Path(root or "."), publisher=publisher)
@@ -73,7 +101,18 @@ def execute_next_job(queue, workflow, *, root=None, advance_job=advance, publish
     try:
         if hasattr(workflow, "set_task_context"):
             workflow.set_task_context(job["task_id"])
-        result = _stage_result(_dispatch(workflow, job, Path(root or ".")))
+        dispatch_job, source_digest = _p9_dispatch_job(queue, job) if job["stage"] == "P9" else (job, None)
+        review = load_review(job, source_digest) if job["stage"] == "P9" else None
+        if review is None:
+            result = _stage_result(_dispatch(workflow, dispatch_job, Path(root or ".")))
+        else:
+            output = assemble_reviewed_p9(
+                lambda payload: dispatch_stage(workflow, "P9", payload), dispatch_job["payload"], review,
+            )
+            result = _stage_result(output)
+            result["reviewed_p9_recovery"] = review_audit(review)
+        if source_digest is not None:
+            result["recovered_p9_source_digest"] = source_digest
     except Exception as exc:
         retry_delay = 60 if int(job.get("attempt", 1)) < 3 else None
         queue.finish(job, error_code=type(exc).__name__, retry_delay_seconds=retry_delay)

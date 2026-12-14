@@ -26,6 +26,8 @@ export async function proxyControlApi(context, baseVariable, timeoutMs = 15_000)
   const method = context.request.method.toUpperCase();
   if (!new Set(["GET", "POST"]).has(method)) return json({ ok: false, message: "请求方法不允许" }, 405);
   const requestId = crypto.randomUUID();
+  const bufferTaskRead = method === "GET" && baseVariable === "TASK_API_BASE_URL"
+    && /^\/tasks\/[^/]+\/(?:delivery|progress)$/.test(new URL(context.request.url).pathname);
   try {
     const env = runtime(context);
     const headers = new Headers();
@@ -42,7 +44,7 @@ export async function proxyControlApi(context, baseVariable, timeoutMs = 15_000)
       headers,
       body,
       redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs)
+      signal: AbortSignal.timeout(bufferTaskRead ? 25_000 : timeoutMs)
     });
     const responseHeaders = new Headers({
       "Cache-Control": "no-store",
@@ -55,7 +57,9 @@ export async function proxyControlApi(context, baseVariable, timeoutMs = 15_000)
       const value = upstream.headers.get(name);
       if (value) responseHeaders.set(name, value);
     }
-    return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
+    // Finish the task response before committing headers so a stalled body returns the gateway error.
+    const responseBody = bufferTaskRead && upstream.body !== null ? await upstream.arrayBuffer() : upstream.body;
+    return new Response(responseBody, { status: upstream.status, headers: responseHeaders });
   } catch (error) {
     const unavailable = error?.message === "GatewayNotConfigured" || error?.message === "GatewayOriginNotHttps";
     return json({ ok: false, code: unavailable ? "gateway_not_configured" : "upstream_unavailable", request_id: requestId,

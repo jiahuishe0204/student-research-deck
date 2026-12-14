@@ -6,8 +6,10 @@ import os
 
 from epo_ops import EPOClient
 from patsnap_mcp import PatsnapMCPClient
+from production_artifacts import ppt_storyline_partial_metadata
 from retrieval import search_all, search_patsnap_literature
 from research_sources import merge_search_results, plan_patsnap_queries, plan_search_queries
+from source_catalog import citation_source, model_source
 
 
 def _data(result):
@@ -30,6 +32,46 @@ def _one(queue, task_id, stage, job_key=None):
     if len(jobs) != 1 or jobs[0]["status"] != "succeeded":
         raise RuntimeError("%s 阶段结果尚未就绪" % stage)
     return jobs[0]
+
+
+def _p4_source(job):
+    source = job["payload"]["source_record"]
+    source_id = source["source_id"]
+    result = _data(job["result"])
+    if (job["status"] != "succeeded" or job["job_key"] != "P4:" + source_id
+            or result["source_id"] != source_id
+            or any(record["source_id"] != source_id for record in result["evidence_records"])):
+        raise ValueError("P4 来源与证据身份不一致")
+    return source, result["evidence_records"]
+
+
+def recover_p9_sources(queue, task_id, payload):
+    """Recover only catalog entries proven by this task's existing P4 checkpoints."""
+    sources = payload.get("source_records") or []
+    evidence = payload.get("evidence_records") or []
+    source_ids = {record["source_id"] for record in sources}
+    if len(source_ids) != len(sources) or len({record["evidence_id"] for record in evidence}) != len(evidence):
+        raise ValueError("P9 来源或证据编号重复")
+
+    missing = {}
+    for record in evidence:
+        if record["source_id"] not in source_ids:
+            missing.setdefault(record["source_id"], {})[record["evidence_id"]] = record
+    if not missing:
+        return []
+
+    jobs = queue.stage_jobs(task_id=task_id, stage="P4")
+    recovered = []
+    for source_id, expected in missing.items():
+        matches = [job for job in jobs if job["job_key"] == "P4:" + source_id]
+        if len(matches) != 1 or matches[0]["status"] != "succeeded":
+            raise ValueError("P9 缺失来源没有唯一成功的 P4 作业")
+        source, records = _p4_source(matches[0])
+        actual = {record["evidence_id"]: record for record in records}
+        if len(actual) != len(records) or actual != expected:
+            raise ValueError("P9 缺失来源的证据与 P4 作业不一致")
+        recovered.append(citation_source(source))
+    return recovered
 
 
 def _patent_client(root):
@@ -106,17 +148,21 @@ def advance(queue, job, result, *, root, publisher=None):
         p1 = _one(queue, task_id, "P1")
         p2 = _one(queue, task_id, "P2")
         p3 = _one(queue, task_id, "P3", "P3:screen")
-        screened_sources = _data(p3["result"]).get("sources", p3["payload"]["sources"])
+        sources = [model_source(_p4_source(item)[0]) for item in p4_jobs]
+        if len({item["source_id"] for item in sources}) != len(sources):
+            raise ValueError("P4 来源编号重复")
         groups = [_data(item["result"]) for item in p4_jobs]
         evidence = [record for group in groups for record in group.get("evidence_records", [])]
         figures = [record for group in groups for record in group.get("figure_records", [])]
         if not evidence:
             raise RuntimeError("保留来源没有可提取证据")
+        if len({item["evidence_id"] for item in evidence}) != len(evidence):
+            raise ValueError("P4 证据编号重复")
         queue.enqueue(task_id=task_id, job_key="P5", stage="P5", payload={
             "intent": _data(p1["result"]), "plan": _data(p2["result"]),
             "evidence": evidence, "evidence_contexts": [{"source_id": group.get("source_id"),
                 "reading_scope": group.get("reading_scope")} for group in groups],
-            "figure_records": figures, "sources": screened_sources,
+            "figure_records": figures, "sources": sources,
             "tier": p3["payload"]["tier"],
         })
         return "P5"
@@ -158,8 +204,9 @@ def advance(queue, job, result, *, root, publisher=None):
     if stage == "P9":
         if publisher is None:
             raise RuntimeError("P9 缺少私有交付物发布器")
+        partial = ppt_storyline_partial_metadata(data)
         publisher(task_id, data, payload)
-        return "completed"
+        return partial.get("completion_status", "completed")
     raise ValueError("未知生产阶段")
 
 

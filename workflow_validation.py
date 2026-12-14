@@ -292,7 +292,10 @@ def validate_verification(value, claim_ids, evidence_ids, claim_items=None):
     return value
 
 
-def validate_final(value, claim_ids, source_ids, evidence_ids, verification=None):
+P9_STORYLINE_OMITTED = "PPT 主线暂未交付，请参阅逐页内容。"
+
+
+def validate_final(value, claim_ids, source_ids, evidence_ids, verification=None, *, allow_storyline_omission=True):
     validate_stage_output("P9", value)
     if not set(value["source_ids"]).issubset(set(source_ids)) or not set(value["evidence_ids"]).issubset(set(evidence_ids)):
         raise ContractError("P9 输出引用了输入之外的来源或证据")
@@ -316,12 +319,25 @@ def validate_final(value, claim_ids, source_ids, evidence_ids, verification=None
         raise ContractError("P9 报告重复生成参考文献标题，不能交付")
     if any(item["claim_id"] not in set(claim_ids) for item in value["change_log"]):
         raise ContractError("P9 变更记录使用了不存在的 claim_id")
+    omissions = value.get("omissions", [])
+    withheld = {item["claim_id"] for item in value["change_log"] if item["action"] == "withheld"}
+    if value.get("completion_status") == "partial":
+        if (not allow_storyline_omission or verification is None or len(omissions) != 1
+                or omissions[0]["scope"] != "ppt_storyline" or value["final_ppt"]["storyline"] != P9_STORYLINE_OMITTED):
+            raise ContractError("P9 主线暂缓交付状态与内容不一致")
+        omitted_claim_ids = omissions[0]["claim_ids"]
+        if not withheld or set(omitted_claim_ids) != withheld or len(omitted_claim_ids) != len(withheld):
+            raise ContractError("P9 暂缓交付的声明与变更记录不一致")
+    elif omissions or withheld:
+        raise ContractError("P9 必须标明部分交付状态")
     if verification is not None:
         expected = {"keep": "kept", "revise": "revised", "remove": "removed", "mark_unverified": "marked_unverified"}
         decisions = {item["claim_id"]: expected[item["action"]] for item in verification.get("results", [])}
         changes = {item["claim_id"]: item["action"] for item in value["change_log"]}
         if len(changes) != len(value["change_log"]) or set(changes) != set(decisions):
             raise ContractError("P9 必须为每条核验声明保留且仅保留一条变更记录")
-        if any(changes[claim_id] != action for claim_id, action in decisions.items()):
+        if withheld and all(decisions[claim_id] == "kept" for claim_id in withheld):
+            raise ContractError("P9 主线没有需要暂缓交付的核验声明")
+        if any(changes[claim_id] != action for claim_id, action in decisions.items() if claim_id not in withheld):
             raise ContractError("P9 变更动作未落实 P8 核验结论")
     return value

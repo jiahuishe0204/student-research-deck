@@ -68,6 +68,19 @@ class ScfTransitionTests(unittest.TestCase):
         self.assertEqual(jobs[0]["payload"]["completion_status"], "partial")
         self.assertIn("不对研究问题作实质性科学结论", jobs[0]["payload"]["final_delivery"]["final_report"]["markdown"])
 
+    def test_p9_storyline_partial_reaches_publish_job(self):
+        from workflow_validation import P9_STORYLINE_OMITTED
+
+        final = {"completion_status": "partial",
+                 "omissions": [{"scope": "ppt_storyline", "claim_ids": ["CLM-0001"]}],
+                 "change_log": [{"claim_id": "CLM-0001", "action": "withheld"}],
+                 "final_ppt": {"storyline": P9_STORYLINE_OMITTED}}
+        job = {"task_id": "T1", "stage": "P9",
+               "payload": {"tier": "fast", "completion_status": "completed"}}
+        publish, = plan_next_stage(Connection(), job, envelope(final))
+        self.assertEqual(publish["payload"]["completion_status"], "partial")
+        self.assertEqual(publish["payload"]["final_delivery"], final)
+
     def test_p4_barrier_waits_for_all_sources_and_aggregates_evidence(self):
         p3 = envelope({"sources": [{"source_id": "S1", "title": "A"}], "screening": {"decisions": []}})
         prior = ("source:S0", json.dumps(envelope({"evidence_records": [{"evidence_id": "E0", "source_id": "S1"}], "figure_records": []})))

@@ -77,6 +77,26 @@ class ScfTerminalDeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "演示逐页内容为空"):
             artifact_bodies(bad, [])
 
+    def test_p9_storyline_partial_applies_status_and_keeps_report_minimum(self):
+        from workflow_validation import P9_STORYLINE_OMITTED
+
+        final = self.final_delivery()
+        final["completion_status"] = "partial"
+        final["omissions"] = [{"scope": "ppt_storyline", "claim_ids": ["CLM-0001"]}]
+        final["change_log"] = [{"claim_id": "CLM-0001", "action": "withheld"}]
+        final["final_ppt"]["storyline"] = P9_STORYLINE_OMITTED
+        with self.assertRaisesRegex(ValueError, "8000"):
+            artifact_bodies(final, [])
+        final["final_report"]["markdown"] = "# 报告\n\n" + "中" * 8000
+        repository, store = Repository(), Store()
+        result = publish_final_delivery(
+            object(), {"task_id": "TASK-12345678", "final_delivery": final},
+            repository=repository, artifact_store=store,
+        )
+        self.assertEqual(result["completion_status"], "partial")
+        self.assertEqual([call["completion_status"] for call in repository.publish_calls], ["partial"] * 3)
+        self.assertEqual(json.loads(artifact_bodies(final, [])["ppt_content"][0])["omissions"], final["omissions"])
+
 
 if __name__ == "__main__":
     unittest.main()

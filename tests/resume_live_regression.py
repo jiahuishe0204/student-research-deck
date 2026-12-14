@@ -87,6 +87,11 @@ def claims_locate_in_delivery(claims, report, ppt):
         location = claim.get("location_type")
         if location == "report_section":
             haystack = report_text
+        elif location == "ppt_storyline":
+            if (claim.get("section_or_page_id") != "storyline"
+                    or claim["original_text"] not in str((ppt or {}).get("storyline") or "")):
+                return False
+            continue
         else:
             page = pages.get(str(claim.get("section_or_page_id") or ""), {})
             if location == "ppt_speaker_note":

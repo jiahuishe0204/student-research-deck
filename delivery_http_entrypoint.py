@@ -66,8 +66,9 @@ def _services(path):  # pragma: no cover - real SCF smoke path
     auth = SessionAuthenticator(connection, common.identity_secret)
     services = {"connection": connection, "auth": auth}
     if path.rstrip("/").endswith("/tasks") or "/tasks/" in path:
-        # Resolve the protected owner allowlist to the existing verified accounts.
-        # Hash addresses with the same identity key; never expose them to the browser or logs.
+        # Keep the owner testing lane server-side. Resolve configured email
+        # addresses to the existing verified account IDs through keyed hashes;
+        # never expose the allowlist to the browser or write it to request logs.
         owner_emails = [item.strip() for item in
                         os.environ.get("OWNER_UNLIMITED_FAST_EMAILS", "").split(",")
                         if item.strip()]

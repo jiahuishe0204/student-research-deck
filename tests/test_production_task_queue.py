@@ -65,13 +65,32 @@ class ProductionTaskQueueTests(unittest.TestCase):
         self.assertEqual(connection.rollbacks, 1)
 
     def test_owner_fast_lane_can_retry_without_claiming_existing_entitlement(self):
-        connection = Connection([("failed", "P2", "fast"), ("job-1", "permanent_failed")])
+        connection = Connection([("failed", "P2", "fast"),
+                                 ("job-1", "permanent_failed", "not_ready", None)])
         result = PostgresTaskQueue(
             connection, owner_unlimited_fast_user_ids={"owner-user"}
         ).retry_failed_task(user_id="owner-user", task_id="TASK-1")
         statements = [sql for sql, _ in connection.cursor_value.calls]
         self.assertEqual(result["status"], "queued")
-        self.assertFalse(any("free_entitlements" in sql for sql in statements))
+        self.assertFalse(any("free_entitlements" in sql for sql, _ in connection.cursor_value.calls))
+        self.assertEqual(connection.commits, 1)
+
+    def test_retry_failed_transition_preserves_saved_result(self):
+        connection = Connection([
+            ("failed", "P3", "fast"),
+            ("job-p3-screen", "succeeded", "done", "RuntimeError:来源质量门未通过"),
+        ])
+        result = PostgresTaskQueue(
+            connection, owner_unlimited_fast_user_ids={"owner-user"}
+        ).retry_failed_task(user_id="owner-user", task_id="TASK-1")
+        statements = [sql for sql, _ in connection.cursor_value.calls]
+        transition_update = next(sql for sql in statements if "transition_status='pending'" in sql)
+
+        self.assertEqual(result, {"task_id": "TASK-1", "status": "queued", "current_stage": "P3"})
+        self.assertIn("status='succeeded' AND transition_status='done'", transition_update)
+        self.assertIn("transition_error IS NOT NULL", transition_update)
+        self.assertNotIn("result=NULL", transition_update)
+        self.assertFalse(any("SET status='pending',attempt=0,result=NULL" in sql for sql in statements))
         self.assertEqual(connection.commits, 1)
 
     def test_create_task_without_entitlement_fails_without_partial_write(self):
@@ -208,7 +227,7 @@ class ProductionTaskQueueTests(unittest.TestCase):
     def test_delivery_requires_owner_completed_p9_and_three_artifacts(self):
         expires = datetime(2026, 10, 31, tzinfo=timezone.utc)
         connection = Connection([
-            ("Topic", "fast", {"data": {"final_report": {"markdown": "ok"}}}),
+            ("Topic", "fast", {"data": {"final_report": {"markdown": "ok"}}}, "completed"),
             ("a1", "ppt_content", "application/json", expires),
             ("a2", "references", "application/json", expires),
             ("a3", "report", "text/markdown; charset=utf-8", expires),
@@ -217,11 +236,12 @@ class ProductionTaskQueueTests(unittest.TestCase):
         self.assertEqual(len(delivery["artifacts"]), 3)
         self.assertIn("T", delivery["artifacts"][0]["expires_at"])
         self.assertIn("t.user_id=%s", connection.cursor_value.calls[0][0])
+        self.assertNotIn("completion_status", delivery)
 
     def test_delivery_accepts_partial_completion(self):
         expires = datetime(2026, 10, 31, tzinfo=timezone.utc)
         connection = Connection([
-            ("Topic", "fast", {"data": {"final_report": {"markdown": "partial ok"}}}),
+            ("Topic", "fast", {"data": {"final_report": {"markdown": "partial ok"}}}, "partial"),
             ("a1", "ppt_content", "application/json", expires),
             ("a2", "references", "application/json", expires),
             ("a3", "report", "text/markdown; charset=utf-8", expires),
@@ -230,6 +250,28 @@ class ProductionTaskQueueTests(unittest.TestCase):
 
         self.assertEqual(delivery["final_delivery"]["final_report"]["markdown"], "partial ok")
         self.assertIn("t.status IN ('completed','partial')", connection.cursor_value.calls[0][0])
+
+    def test_delivery_exposes_scope_and_file_status_only_for_explicit_storyline_partial(self):
+        from workflow_validation import P9_STORYLINE_OMITTED
+
+        result = {"completion_status": "partial",
+                  "omissions": [{"scope": "ppt_storyline", "claim_ids": ["CLM-0001"]}],
+                  "change_log": [{"claim_id": "CLM-0001", "action": "withheld"}],
+                  "final_ppt": {"storyline": P9_STORYLINE_OMITTED}}
+        rows = [
+            ("a1", "ppt_content", "application/json", None),
+            ("a2", "references", "application/json", None),
+            ("a3", "report", "text/markdown; charset=utf-8", None),
+        ]
+        connection = Connection([("Topic", "fast", {"data": result}, "partial"), *rows])
+        delivery = PostgresTaskQueue(connection).task_delivery(user_id="u1", task_id="TASK-1")
+        self.assertEqual(delivery["completion_status"], "partial")
+        self.assertEqual(delivery["omissions"], result["omissions"])
+        self.assertEqual({item["kind"]: item["content_status"] for item in delivery["artifacts"]},
+                         {"report": "complete", "ppt_content": "partial", "references": "complete"})
+        connection = Connection([("Topic", "fast", {"data": result}, "completed"), *rows])
+        with self.assertRaisesRegex(RuntimeError, "状态"):
+            PostgresTaskQueue(connection).task_delivery(user_id="u1", task_id="TASK-1")
 
 
 if __name__ == "__main__":

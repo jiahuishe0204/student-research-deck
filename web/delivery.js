@@ -1,6 +1,6 @@
 const byId = id => document.getElementById(id);
 const SAMPLE_FILES = { report: './sample-delivery/report.md', slides: './sample-delivery/ppt-content.md' };
-const state = { report: '', slides: '', reportSections: [], slidePages: [], sources: [], view: 'report', selectedSlide: 0, sourceFilter: '全部', taskId: '', topic: '', artifacts: [], production: false };
+const state = { report: '', slides: '', reportSections: [], slidePages: [], sources: [], view: 'report', selectedSlide: 0, sourceFilter: '全部', taskId: '', topic: '', artifacts: [], production: false, deliveryNotice: '' };
 const VIEW_ORDER = ['report', 'slides', 'sources'];
 const deliveryCsrfKey = 'research_csrf_token';
 const deliveryAuthChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('research-delivery-auth') : null;
@@ -221,17 +221,21 @@ async function changeView(view) {
   );
 }
 function currentMarkdown() {
-  if (state.view === 'report') return state.report;
-  if (state.view === 'slides') return state.slidePages[state.selectedSlide].raw;
-  return `# 引用与图源\n\n${state.sources.map(source => `- ${source.kind}｜${source.label}：${source.url}`).join('\n')}\n`;
+  const notice = state.deliveryNotice ? `> ${state.deliveryNotice}\n\n` : '';
+  if (state.view === 'report') return notice + state.report;
+  if (state.view === 'slides') return notice + state.slidePages[state.selectedSlide].raw;
+  return notice + `# 引用与图源\n\n${state.sources.map(source => `- ${source.kind}｜${source.label}：${source.url}`).join('\n')}\n`;
 }
 function artifactInfo(kind) {
-  const topic = (state.report.match(/^#\s+(.+)$/m) || [])[1] || state.topic || '调研主题';
-  const safeTopic = topic.replace(/[\\/:*?"<>|]/g, '-').trim();
+  const topic = state.topic || (state.production ? state.taskId : (state.report.match(/^#\s+(.+)$/m) || [])[1]) || '调研主题';
+  // Leave room for the suffix and extension within the COS signer's 100-character limit.
+  const safeTopic = topic.replace(/[\\/:*?"<>|]/g, '-').trim().slice(0, 80) || state.taskId || '调研主题';
   return { content: kind === 'report' ? state.report : state.slides, title: `${safeTopic}-${kind === 'report' ? '调研报告' : 'PPT内容包'}` };
 }
 function completeArtifactHtml(kind) {
   const artifact = artifactInfo(kind);
+  const deliveryLabel = state.deliveryNotice ? '部分交付' : '完整交付文件';
+  const notice = state.deliveryNotice ? `<div class="notice">${escapeHtml(state.deliveryNotice)}</div>` : '';
   const body = kind === 'report'
     ? `<div class="report-document">${renderMarkdown(state.report)}</div>`
     : `<div class="slide-package">${state.slidePages.map(page => `<article class="slide-document"><div class="slide-topline"><span class="slide-counter">第 ${page.number} 页 / 共 ${state.slidePages.length} 页</span></div><h1>${escapeHtml(page.navigationTitle)}</h1><p class="slide-subtitle">${escapeHtml(page.title)}</p>${renderSlideBlock('上屏文字', page.blocks['上屏文字'])}${renderFigureBlock(page.blocks['配图建议'])}${renderSlideBlock('专业答辩式讲稿', page.blocks['讲稿'], 'speaker-notes')}${renderSlideBlock('参考来源', page.blocks['来源'])}</article>`).join('')}</div>`;
@@ -240,7 +244,7 @@ function completeArtifactHtml(kind) {
 <title>${escapeHtml(artifact.title)}</title>
 <style>
 @page{size:A4;margin:18mm 17mm}*{box-sizing:border-box}body{margin:0;color:#2f3041;background:#fff;font-family:"Microsoft YaHei","PingFang SC",Arial,sans-serif;line-height:1.8}.document{max-width:850px;margin:0 auto;padding:36px 42px}.report-document,.slide-document{max-width:none}.report-document h1,.slide-document h1{font-family:"SimSun","Songti SC",serif;font-size:26px;line-height:1.45;margin:34px 0 15px}.report-document h1:first-child{margin-top:0}.report-document h2,.slide-block h2{margin:27px 0 10px}.report-document p,.report-document li,.slide-block p,.slide-block li{font-size:14px;line-height:1.9}.report-document a,.slide-block a{color:#514397}.speaker-notes{margin-top:20px;padding:16px 18px;border-left:3px solid #a89ad2;background:#f5f3fa}.slide-topline{margin-bottom:8px}.slide-counter{font-size:11px;color:#6658b5}.slide-document{padding-bottom:22px;margin-bottom:30px;border-bottom:1px solid #e6e2e9;break-after:page}.slide-document:last-child{break-after:auto}.slide-subtitle{font-size:17px;font-weight:600;color:#565267}.slide-block{break-inside:avoid}@media(max-width:650px){.document{padding:24px 20px}}@media print{.document{padding:0}a{color:#2f3041;text-decoration:none}}
-</style></head><body><main class="document"><div class="notice">完整交付文件 · 共 ${kind === 'report' ? state.reportSections.length + ' 个报告章节' : state.slidePages.length + ' 页 PPT 内容'}。</div>${body}<div class="footer">调研交付台 · 完整交付文件</div></main></body></html>`;
+</style></head><body><main class="document"><div class="notice">${deliveryLabel} · 共 ${kind === 'report' ? state.reportSections.length + ' 个报告章节' : state.slidePages.length + ' 页 PPT 内容'}。</div>${notice}${body}<div class="footer">调研交付台 · ${deliveryLabel}</div></main></body></html>`;
 }
 function downloadHtml(kind) {
   const artifact = artifactInfo(kind); const filename = `${artifact.title}.html`;
@@ -254,16 +258,49 @@ function printArtifactAsPdf(kind) {
   printWindow.opener = null; printWindow.document.open(); printWindow.document.write(completeArtifactHtml(kind)); printWindow.document.close();
   printWindow.document.title = artifact.title;
   setTimeout(() => { printWindow.focus(); printWindow.print(); }, 250);
-  byId('action-feedback').textContent = `已打开完整${kind === 'report' ? '调研报告' : 'PPT 内容包'}打印窗口；请选择“另存为 PDF”。`;
+  const label = kind === 'report' ? '完整调研报告' : state.deliveryNotice ? 'PPT 逐页内容' : '完整 PPT 内容包';
+  byId('action-feedback').textContent = `已打开${label}打印窗口，请选择“另存为 PDF”。`;
 }
 function downloadArtifact(kind, format) {
   const artifact = artifactInfo(kind);
-  if (format === 'markdown' && state.production) {
-    requestPrivateDownload(kind === 'report' ? 'report' : 'ppt_content', `${artifact.title}.md`)
+  if (state.production && (format === 'json' || (format === 'markdown' && kind === 'report'))) {
+    const artifactKind = { report: 'report', slides: 'ppt_content', references: 'references' }[kind];
+    const title = kind === 'references' ? artifact.title.replace(/-PPT内容包$/, '-参考文献') : artifact.title;
+    const extension = format === 'json' ? 'json' : 'md';
+    requestPrivateDownload(artifactKind, `${title}.${extension}`)
       .catch(error => { byId('action-feedback').textContent = error.message; });
   } else if (format === 'markdown') downloadText(artifact.content, `${artifact.title}.md`);
   else if (format === 'html') downloadHtml(kind);
   else printArtifactAsPdf(kind);
+}
+function partialDeliveryNotice(delivery) {
+  // Older download API builds expose P9 metadata only inside final_delivery.
+  const completionStatus = delivery.completion_status ?? delivery.final_delivery?.completion_status;
+  const omissions = delivery.omissions ?? delivery.final_delivery?.omissions;
+  if (completionStatus !== 'partial' || !Array.isArray(omissions)
+      || !omissions.some(omission => omission?.scope === 'ppt_storyline')) return '';
+  return delivery.delivery_notice || '报告、PPT 逐页内容和参考文献均可下载。PPT 主线仍需核验，暂未交付。';
+}
+function showPartialDeliveryDownloads() {
+  const menu = byId('download-options');
+  for (const option of menu.querySelectorAll('[data-kind="slides"]')) {
+    if (option.dataset.format === 'markdown') option.dataset.format = 'json';
+    option.querySelector('strong').textContent = `PPT 逐页内容 · ${option.dataset.format.toUpperCase()}`;
+    option.querySelector('span').textContent = '含逐页讲稿，PPT 主线暂未交付';
+  }
+  if (!menu.querySelector('[data-kind="references"]')) {
+    const references = document.createElement('button');
+    references.type = 'button';
+    references.setAttribute('role', 'menuitem');
+    references.dataset.kind = 'references';
+    references.dataset.format = 'json';
+    const title = document.createElement('strong');
+    title.textContent = '参考文献 · JSON';
+    const description = document.createElement('span');
+    description.textContent = '下载本次交付的参考文献与证据记录';
+    references.append(title, description);
+    menu.append(references);
+  }
 }
 function currentFilename() {
   const prefix = state.production ? (state.topic || state.taskId) : '慢性植入神经接口';
@@ -341,18 +378,82 @@ byId('delivery-login').addEventListener('submit', async event => {
   const status = byId('delivery-login-status');
   if (!deliveryChallengeId || !/^[0-9]{6}$/.test(code)) { status.textContent = '请输入邮件中的 6 位验证码。'; return; }
   const button = byId('delivery-verify-code'); button.disabled = true;
+  status.textContent = '正在验证邮箱……';
   try {
     const data = await deliveryAuthRequest('/auth/otp/verify', { challenge_id: deliveryChallengeId, code });
     if (!data.csrf_token) throw new Error('登录未完成，请重试。');
     saveDeliveryCsrfToken(data.csrf_token);
     deliveryChallengeId = ''; byId('delivery-code').value = '';
-    await loadDelivery();
+    await loadDelivery(true);
   } catch (error) { status.textContent = error.message; }
   finally { button.disabled = false; }
 });
-async function loadDelivery() {
+async function readSavedTask(taskId, resource) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    const response = await fetch(`/tasks/${encodeURIComponent(taskId)}/${resource}`, {
+      credentials: 'include', cache: 'no-store', signal: controller.signal,
+    });
+    if (response.status === 401) return { sessionExpired: true };
+    const payload = await response.json();
+    return {
+      data: response.ok ? payload?.data : null,
+      notFound: response.status === 404 && payload?.code === 'task_not_found',
+    };
+  } catch {
+    return {};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function showDeliveryLogin(sessionExpired = false) {
+  if (sessionExpired) {
+    clearDeliveryCsrfToken();
+    byId('delivery-login-status').textContent = '请使用任务所属邮箱重新验证。';
+  }
+  document.querySelector('.header-action').textContent = '邮箱验证';
+  byId('loading-state').hidden = true;
+  byId('delivery-login').hidden = false;
+  document.querySelector('.delivery-app').setAttribute('aria-busy', 'false');
+}
+
+function showDeliveryError(taskId, heading, message, showProgressLink = true) {
+  const panel = byId('load-error');
+  if (heading) panel.querySelector('h2').textContent = heading;
+  if (message) panel.querySelector('p').textContent = message;
+  const link = byId('task-progress-link');
+  link.hidden = !taskId || !showProgressLink;
+  if (!link.hidden) {
+    link.onclick = () => sessionStorage.setItem('research-delivery.production-task.v1', taskId);
+  }
+  byId('loading-state').hidden = true;
+  panel.hidden = false;
+  document.querySelector('.delivery-app').setAttribute('aria-busy', 'false');
+}
+
+function showTaskProgress(taskId, progress) {
+  document.querySelector('.header-action').textContent = '已验证邮箱';
+  const stage = progress.current_stage || '未知阶段';
+  if (progress.status === 'failed') {
+    showDeliveryError(taskId, `任务在 ${stage} 阶段中断`, '请返回任务进度查看详情或恢复失败阶段。');
+  } else if (progress.status === 'completed' || progress.status === 'partial') {
+    const status = progress.status === 'partial' ? '任务已部分交付' : '任务已完成';
+    showDeliveryError(taskId, `${status}，暂时无法读取交付内容`, '请稍后重新载入这条任务的交付内容。');
+  } else if (progress.status === 'cancelled') {
+    showDeliveryError(taskId, `任务已取消（${stage}）`, '请返回任务进度查看已保存的结果。');
+  } else if (progress.status === 'expired') {
+    showDeliveryError(taskId, '交付已过期', '这条任务的交付文件已超过保存期限。', false);
+  } else {
+    showDeliveryError(taskId, `任务尚未完成（${stage}）`, '请返回任务进度查看最新状态。任务完成后，此链接可用于查看交付内容。');
+  }
+}
+
+async function loadDelivery(justVerified = false) {
   byId('delivery-login').hidden = true; byId('load-error').hidden = true; byId('loading-state').hidden = false; byId('delivery-body').hidden = true; document.querySelector('.delivery-app').setAttribute('aria-busy', 'true');
   const taskId = new URL(location.href).searchParams.get('task') || '';
+  const validTaskId = /^TASK-[A-Za-z0-9_-]{6,64}$/.test(taskId);
   if (taskId) {
     document.querySelector('.result-heading h1').textContent = '调研交付';
     document.title = '调研交付｜调研交付台';
@@ -360,37 +461,39 @@ async function loadDelivery() {
     document.querySelector('.boundary-note').hidden = true;
     document.querySelector('footer p').textContent = '私有交付阅读页 · 文件保留七天';
     const account = document.querySelector('.header-action');
-    account.textContent = '邮箱验证'; account.classList.remove('login-pending');
+    account.textContent = justVerified ? '已验证邮箱' : '邮箱验证'; account.classList.remove('login-pending');
     account.removeAttribute('title'); account.setAttribute('aria-disabled', 'true');
+    byId('loading-state').querySelector('p').textContent = justVerified
+      ? '邮箱已验证，正在读取此任务的交付内容……' : '正在读取此任务的交付内容……';
   }
   try {
     if (taskId) {
-      if (!/^TASK-[A-Za-z0-9_-]{6,64}$/.test(taskId)) throw new Error('invalid task id');
-      if (!deliveryCsrfToken()) { byId('loading-state').hidden = true; byId('delivery-login').hidden = false; document.querySelector('.delivery-app').setAttribute('aria-busy', 'false'); return; }
-      const response = await fetch(`/tasks/${encodeURIComponent(taskId)}/delivery`, { credentials: 'include', cache: 'no-store' });
-      const payload = await response.json().catch(() => ({}));
-      if (response.status === 401) { clearDeliveryCsrfToken(); byId('loading-state').hidden = true; byId('delivery-login').hidden = false; byId('delivery-login-status').textContent = '请使用任务所属邮箱重新验证。'; document.querySelector('.delivery-app').setAttribute('aria-busy', 'false'); return; }
-      if (!response.ok || !payload.data?.final_delivery) {
-        const progressResponse = await fetch(`/tasks/${encodeURIComponent(taskId)}/progress`, { credentials: 'include', cache: 'no-store' });
-        const progressPayload = await progressResponse.json().catch(() => ({}));
-        if (progressResponse.ok && progressPayload.data) {
-          const progress = progressPayload.data;
-          const stage = progress.current_stage || '未知阶段';
-          const heading = byId('load-error').querySelector('h2');
-          const copy = byId('load-error').querySelector('p');
-          const link = byId('task-progress-link');
-          document.querySelector('.header-action').textContent = '任务状态';
-          heading.textContent = progress.status === 'failed' ? `旧任务在 ${stage} 阶段中断` : `任务尚未完成（${stage}）`;
-          copy.textContent = progress.status === 'failed'
-            ? '邮箱验证和任务保存已完成，但后台尚未生成最终交付。你可以返回查看这条旧任务并恢复失败阶段；如果要开始新主题，请回到首页，在主题框输入内容后提交。'
-            : '当前还没有可阅读的最终报告。任务完成后，这个链接会显示报告和 PPT；你也可以返回任务页查看最新进度。';
-          link.hidden = false;
-          link.onclick = () => sessionStorage.setItem('research-delivery.production-task.v1', taskId);
-          throw new Error('task status shown');
-        }
-        throw new Error(payload.message || 'delivery unavailable');
+      if (!validTaskId) {
+        showDeliveryError(taskId, '任务编号无效', '请检查交付链接中的任务编号。', false);
+        return;
       }
-      const delivery = payload.data; const final = delivery.final_delivery;
+      if (!deliveryCsrfToken()) { showDeliveryLogin(); return; }
+      let result = await readSavedTask(taskId, 'delivery');
+      if (result.sessionExpired) { showDeliveryLogin(true); return; }
+      if (!result.data?.final_delivery) {
+        const progress = await readSavedTask(taskId, 'progress');
+        if (progress.sessionExpired) { showDeliveryLogin(true); return; }
+        if (progress.data?.status === 'completed' || progress.data?.status === 'partial') {
+          result = await readSavedTask(taskId, 'delivery');
+          if (result.sessionExpired) { showDeliveryLogin(true); return; }
+        }
+        if (!result.data?.final_delivery) {
+          if (progress.data?.status) {
+            showTaskProgress(taskId, progress.data);
+          } else if (progress.notFound) {
+            showDeliveryError(taskId, '无法访问此任务', '未找到此任务，或当前账户无权访问。', false);
+          } else {
+            showDeliveryError(taskId, '暂时无法读取交付内容', '暂时无法确认任务进度。你可以重新载入，或返回查看这条任务。');
+          }
+          return;
+        }
+      }
+      const delivery = result.data; const final = delivery.final_delivery;
       state.taskId = taskId; state.topic = delivery.topic || ''; state.production = true; state.artifacts = delivery.artifacts || [];
       state.report = final.final_report?.markdown || '';
       state.slides = pptToMarkdown(final.final_ppt || {});
@@ -398,8 +501,13 @@ async function loadDelivery() {
       document.title = `${delivery.topic || '调研交付'}｜调研交付台`;
       const account = document.querySelector('.header-action');
       if (account) { account.textContent = '已验证邮箱'; account.classList.remove('login-pending'); account.removeAttribute('aria-disabled'); account.removeAttribute('title'); }
-      document.querySelector('.boundary-note h2').textContent = '内容已完成，引用边界仍需核对。';
-      document.querySelector('.boundary-note p').textContent = '本页读取当前账户的私有交付结果。报告与 PPT 使用同一套核验证据；正式提交课程或比赛前，仍应复核原文与图片许可。';
+      state.deliveryNotice = partialDeliveryNotice(delivery);
+      const partial = Boolean(state.deliveryNotice);
+      if (partial) showPartialDeliveryDownloads();
+      document.querySelector('.boundary-note h2').textContent = partial ? '部分交付 · PPT 主线待核验' : '内容已完成，引用边界仍需核对。';
+      document.querySelector('.boundary-note p').textContent = partial
+        ? state.deliveryNotice
+        : '本页读取当前账户的私有交付结果。报告与 PPT 使用同一套核验证据；正式提交课程或比赛前，仍应复核原文与图片许可。';
       document.querySelector('.boundary-note').hidden = false;
       document.querySelector('.delivery-toolbar').hidden = false;
       const footerCopy = document.querySelector('footer p');
@@ -415,7 +523,13 @@ async function loadDelivery() {
     state.reportSections = parseHeadings(state.report); state.slidePages = parseSlides(state.slides); state.sources = extractSources(state.report, state.slides);
     if (!state.reportSections.length || !state.slidePages.length) throw new Error('sample format invalid');
     byId('loading-state').hidden = true; byId('delivery-body').hidden = false; document.querySelector('.delivery-app').setAttribute('aria-busy', 'false'); showView('report');
-  } catch (error) { if (taskId && error.message !== 'task status shown') { byId('load-error').querySelector('h2').textContent = '暂时无法读取交付内容'; byId('load-error').querySelector('p').textContent = '请确认链接完整，并稍后重试。'; } byId('loading-state').hidden = true; byId('load-error').hidden = false; document.querySelector('.delivery-app').setAttribute('aria-busy', 'false'); }
+  } catch {
+    if (taskId) {
+      showDeliveryError(taskId, '暂时无法读取交付内容', '请稍后重新载入这条任务的交付内容。', validTaskId);
+    } else {
+      showDeliveryError('');
+    }
+  }
 }
 document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => changeView(button.dataset.view)));
 document.querySelector('.delivery-view-tabs').addEventListener('keydown', event => { if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return; const buttons = Array.from(document.querySelectorAll('[data-view]')); const current = buttons.findIndex(button => button.getAttribute('aria-selected') === 'true'); const next = buttons[(current + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length]; next.focus(); changeView(next.dataset.view); event.preventDefault(); });
@@ -438,5 +552,5 @@ byId('download-options').addEventListener('keydown', event => {
   }
 });
 document.addEventListener('click', event => { if (!event.target.closest('.download-menu')) setDownloadMenu(false); });
-byId('retry-load').addEventListener('click', loadDelivery);
+byId('retry-load').addEventListener('click', () => loadDelivery());
 loadDelivery();

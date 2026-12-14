@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 
+from production_artifacts import PPT_STORYLINE_CONTENT_STATUS, ppt_storyline_partial_metadata
 from workflow_validation import validate_intent
 
 
@@ -168,9 +169,13 @@ class PostgresTaskQueue:
                 raise TaskNotRetryable("任务没有可恢复的失败阶段")
 
             cursor.execute(
-                """SELECT job_id,status FROM research_task_jobs
-                     WHERE task_id=%s AND stage=%s AND status='permanent_failed'
-                     ORDER BY updated_at DESC LIMIT 1 FOR UPDATE""",
+                """SELECT job_id,status,transition_status,transition_error
+                     FROM research_task_jobs
+                    WHERE task_id=%s AND stage=%s
+                      AND (status='permanent_failed' OR
+                           (status='succeeded' AND transition_status='done'
+                            AND transition_error IS NOT NULL))
+                    ORDER BY updated_at DESC LIMIT 1 FOR UPDATE""",
                 (str(task_id), stage),
             )
             job = cursor.fetchone()
@@ -196,15 +201,29 @@ class PostgresTaskQueue:
                     elif not (state == "reserved" and str(reserved_task) == str(task_id)):
                         raise FreeEntitlementUnavailable("账号的首次免费资格当前不可用于恢复此任务")
 
-            cursor.execute(
-                """UPDATE research_task_jobs
-                      SET status='pending',attempt=0,result=NULL,error_code=NULL,
-                          available_at=CURRENT_TIMESTAMP,lease_token=NULL,lease_until=NULL,
-                          transition_status='not_ready',transition_attempts=0,
-                          transition_error=NULL,updated_at=CURRENT_TIMESTAMP
-                    WHERE job_id=%s AND status='permanent_failed'""",
-                (str(job[0]),),
-            )
+            if job[1] == "permanent_failed":
+                # Re-run failed model work from the saved inputs.
+                cursor.execute(
+                    """UPDATE research_task_jobs
+                          SET status='pending',attempt=0,result=NULL,error_code=NULL,
+                              available_at=CURRENT_TIMESTAMP,lease_token=NULL,lease_until=NULL,
+                              transition_status='not_ready',transition_attempts=0,
+                              transition_error=NULL,updated_at=CURRENT_TIMESTAMP
+                        WHERE job_id=%s AND status='permanent_failed'""",
+                    (str(job[0]),),
+                )
+            else:
+                # Re-run only deterministic orchestration against the saved result;
+                # do not erase the result or incur another model call.
+                cursor.execute(
+                    """UPDATE research_task_jobs
+                          SET transition_status='pending',transition_attempts=0,
+                              transition_error=NULL,available_at=CURRENT_TIMESTAMP,
+                              lease_token=NULL,lease_until=NULL,updated_at=CURRENT_TIMESTAMP
+                        WHERE job_id=%s AND status='succeeded' AND transition_status='done'
+                          AND transition_error IS NOT NULL""",
+                    (str(job[0]),),
+                )
             cursor.execute(
                 """UPDATE research_tasks SET status='queued',updated_at=CURRENT_TIMESTAMP
                      WHERE task_id=%s AND user_id=%s AND status='failed'""",
@@ -219,7 +238,7 @@ class PostgresTaskQueue:
     def task_delivery(self, *, user_id, task_id):
         cursor = self.connection.cursor()
         cursor.execute(
-            """SELECT t.topic,t.tier,j.result
+            """SELECT t.topic,t.tier,j.result,t.status
                  FROM research_tasks t JOIN research_task_jobs j ON j.task_id=t.task_id
                 WHERE t.task_id=%s AND t.user_id=%s AND t.status IN ('completed','partial')
                   AND j.job_key='P9' AND j.status='succeeded'""",
@@ -228,6 +247,10 @@ class PostgresTaskQueue:
         row = cursor.fetchone()
         if not row or not isinstance(row[2], dict) or not isinstance(row[2].get("data"), dict):
             raise LookupError("交付物不存在")
+        final_delivery = row[2]["data"]
+        partial = ppt_storyline_partial_metadata(final_delivery)
+        if partial and row[3] != partial["completion_status"]:
+            raise RuntimeError("任务状态与部分交付结果不一致")
         cursor.execute(
             """SELECT artifact_id,kind,content_type,expires_at
                  FROM task_artifacts WHERE task_id=%s AND status='published' AND downloadable=TRUE
@@ -238,10 +261,14 @@ class PostgresTaskQueue:
             artifacts.append({"artifact_id": str(artifact_id), "kind": kind,
                               "content_type": content_type,
                               "expires_at": expires_at.isoformat() if hasattr(expires_at, "isoformat") else expires_at})
-        if len({item["kind"] for item in artifacts}) < 3:
+        if not PPT_STORYLINE_CONTENT_STATUS.keys() <= {item["kind"] for item in artifacts}:
             raise RuntimeError("交付文件尚未全部发布")
+        if partial:
+            for item in artifacts:
+                if item["kind"] in PPT_STORYLINE_CONTENT_STATUS:
+                    item["content_status"] = PPT_STORYLINE_CONTENT_STATUS[item["kind"]]
         return {"task_id": str(task_id), "topic": row[0], "tier": row[1],
-                "final_delivery": row[2]["data"], "artifacts": artifacts}
+                "final_delivery": final_delivery, "artifacts": artifacts, **partial}
 
     def continue_after_intent(self, *, user_id, task_id, clarification):
         clarification = str(clarification or "").strip()

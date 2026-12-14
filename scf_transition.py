@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 
+from production_artifacts import ppt_storyline_partial_metadata
 from scf_handler import WorkerEventError
 from scf_queue_contracts import parse_queue_job_key, queue_job_key
 
@@ -241,9 +242,12 @@ def plan_next_stage(connection, job: dict, result: dict):
     if stage == "P9":
         if payload.get("action") == "publish":
             return []
+        final_delivery = _data(result, stage)
+        partial = ppt_storyline_partial_metadata(final_delivery)
         return [_job(task_id, "P9", {
-            "action": "publish", "completion_status": payload.get("completion_status", "completed"),
-            "final_delivery": _data(result, stage),
+            "action": "publish",
+            "completion_status": partial.get("completion_status", payload.get("completion_status", "completed")),
+            "final_delivery": final_delivery,
             "source_records": payload.get("source_records", []), "tier": tier,
         }, "publish")]
 
