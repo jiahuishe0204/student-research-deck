@@ -1,6 +1,6 @@
 const byId = id => document.getElementById(id);
 const SAMPLE_FILES = { report: './sample-delivery/report.md', slides: './sample-delivery/ppt-content.md' };
-const state = { report: '', slides: '', reportSections: [], slidePages: [], sources: [], view: 'report', selectedSlide: 0, sourceFilter: '全部', taskId: '', topic: '', artifacts: [], production: false };
+const state = { report: '', slides: '', reportSections: [], slidePages: [], sources: [], view: 'report', selectedSlide: 0, sourceFilter: '全部', taskId: '', topic: '', artifacts: [], production: false, deliveryNotice: '' };
 const VIEW_ORDER = ['report', 'slides', 'sources'];
 const deliveryCsrfKey = 'research_csrf_token';
 const deliveryAuthChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('research-delivery-auth') : null;
@@ -221,17 +221,21 @@ async function changeView(view) {
   );
 }
 function currentMarkdown() {
-  if (state.view === 'report') return state.report;
-  if (state.view === 'slides') return state.slidePages[state.selectedSlide].raw;
-  return `# 引用与图源\n\n${state.sources.map(source => `- ${source.kind}｜${source.label}：${source.url}`).join('\n')}\n`;
+  const notice = state.deliveryNotice ? `> ${state.deliveryNotice}\n\n` : '';
+  if (state.view === 'report') return notice + state.report;
+  if (state.view === 'slides') return notice + state.slidePages[state.selectedSlide].raw;
+  return notice + `# 引用与图源\n\n${state.sources.map(source => `- ${source.kind}｜${source.label}：${source.url}`).join('\n')}\n`;
 }
 function artifactInfo(kind) {
   const topic = state.topic || (state.production ? state.taskId : (state.report.match(/^#\s+(.+)$/m) || [])[1]) || '调研主题';
-  const safeTopic = topic.replace(/[\\/:*?"<>|]/g, '-').trim();
+  // Leave room for the suffix and extension within the COS signer's 100-character limit.
+  const safeTopic = topic.replace(/[\\/:*?"<>|]/g, '-').trim().slice(0, 80) || state.taskId || '调研主题';
   return { content: kind === 'report' ? state.report : state.slides, title: `${safeTopic}-${kind === 'report' ? '调研报告' : 'PPT内容包'}` };
 }
 function completeArtifactHtml(kind) {
   const artifact = artifactInfo(kind);
+  const deliveryLabel = state.deliveryNotice ? '部分交付' : '完整交付文件';
+  const notice = state.deliveryNotice ? `<div class="notice">${escapeHtml(state.deliveryNotice)}</div>` : '';
   const body = kind === 'report'
     ? `<div class="report-document">${renderMarkdown(state.report)}</div>`
     : `<div class="slide-package">${state.slidePages.map(page => `<article class="slide-document"><div class="slide-topline"><span class="slide-counter">第 ${page.number} 页 / 共 ${state.slidePages.length} 页</span></div><h1>${escapeHtml(page.navigationTitle)}</h1><p class="slide-subtitle">${escapeHtml(page.title)}</p>${renderSlideBlock('上屏文字', page.blocks['上屏文字'])}${renderFigureBlock(page.blocks['配图建议'])}${renderSlideBlock('专业答辩式讲稿', page.blocks['讲稿'], 'speaker-notes')}${renderSlideBlock('参考来源', page.blocks['来源'])}</article>`).join('')}</div>`;
@@ -240,7 +244,7 @@ function completeArtifactHtml(kind) {
 <title>${escapeHtml(artifact.title)}</title>
 <style>
 @page{size:A4;margin:18mm 17mm}*{box-sizing:border-box}body{margin:0;color:#2f3041;background:#fff;font-family:"Microsoft YaHei","PingFang SC",Arial,sans-serif;line-height:1.8}.document{max-width:850px;margin:0 auto;padding:36px 42px}.report-document,.slide-document{max-width:none}.report-document h1,.slide-document h1{font-family:"SimSun","Songti SC",serif;font-size:26px;line-height:1.45;margin:34px 0 15px}.report-document h1:first-child{margin-top:0}.report-document h2,.slide-block h2{margin:27px 0 10px}.report-document p,.report-document li,.slide-block p,.slide-block li{font-size:14px;line-height:1.9}.report-document a,.slide-block a{color:#514397}.speaker-notes{margin-top:20px;padding:16px 18px;border-left:3px solid #a89ad2;background:#f5f3fa}.slide-topline{margin-bottom:8px}.slide-counter{font-size:11px;color:#6658b5}.slide-document{padding-bottom:22px;margin-bottom:30px;border-bottom:1px solid #e6e2e9;break-after:page}.slide-document:last-child{break-after:auto}.slide-subtitle{font-size:17px;font-weight:600;color:#565267}.slide-block{break-inside:avoid}@media(max-width:650px){.document{padding:24px 20px}}@media print{.document{padding:0}a{color:#2f3041;text-decoration:none}}
-</style></head><body><main class="document"><div class="notice">完整交付文件 · 共 ${kind === 'report' ? state.reportSections.length + ' 个报告章节' : state.slidePages.length + ' 页 PPT 内容'}。</div>${body}<div class="footer">调研交付台 · 完整交付文件</div></main></body></html>`;
+</style></head><body><main class="document"><div class="notice">${deliveryLabel} · 共 ${kind === 'report' ? state.reportSections.length + ' 个报告章节' : state.slidePages.length + ' 页 PPT 内容'}。</div>${notice}${body}<div class="footer">调研交付台 · ${deliveryLabel}</div></main></body></html>`;
 }
 function downloadHtml(kind) {
   const artifact = artifactInfo(kind); const filename = `${artifact.title}.html`;
@@ -254,16 +258,49 @@ function printArtifactAsPdf(kind) {
   printWindow.opener = null; printWindow.document.open(); printWindow.document.write(completeArtifactHtml(kind)); printWindow.document.close();
   printWindow.document.title = artifact.title;
   setTimeout(() => { printWindow.focus(); printWindow.print(); }, 250);
-  byId('action-feedback').textContent = `已打开完整${kind === 'report' ? '调研报告' : 'PPT 内容包'}打印窗口；请选择“另存为 PDF”。`;
+  const label = kind === 'report' ? '完整调研报告' : state.deliveryNotice ? 'PPT 逐页内容' : '完整 PPT 内容包';
+  byId('action-feedback').textContent = `已打开${label}打印窗口，请选择“另存为 PDF”。`;
 }
 function downloadArtifact(kind, format) {
   const artifact = artifactInfo(kind);
-  if (format === 'markdown' && state.production && kind === 'report') {
-    requestPrivateDownload('report', `${artifact.title}.md`)
+  if (state.production && (format === 'json' || (format === 'markdown' && kind === 'report'))) {
+    const artifactKind = { report: 'report', slides: 'ppt_content', references: 'references' }[kind];
+    const title = kind === 'references' ? artifact.title.replace(/-PPT内容包$/, '-参考文献') : artifact.title;
+    const extension = format === 'json' ? 'json' : 'md';
+    requestPrivateDownload(artifactKind, `${title}.${extension}`)
       .catch(error => { byId('action-feedback').textContent = error.message; });
   } else if (format === 'markdown') downloadText(artifact.content, `${artifact.title}.md`);
   else if (format === 'html') downloadHtml(kind);
   else printArtifactAsPdf(kind);
+}
+function partialDeliveryNotice(delivery) {
+  // Older download API builds expose P9 metadata only inside final_delivery.
+  const completionStatus = delivery.completion_status ?? delivery.final_delivery?.completion_status;
+  const omissions = delivery.omissions ?? delivery.final_delivery?.omissions;
+  if (completionStatus !== 'partial' || !Array.isArray(omissions)
+      || !omissions.some(omission => omission?.scope === 'ppt_storyline')) return '';
+  return delivery.delivery_notice || '报告、PPT 逐页内容和参考文献均可下载。PPT 主线仍需核验，暂未交付。';
+}
+function showPartialDeliveryDownloads() {
+  const menu = byId('download-options');
+  for (const option of menu.querySelectorAll('[data-kind="slides"]')) {
+    if (option.dataset.format === 'markdown') option.dataset.format = 'json';
+    option.querySelector('strong').textContent = `PPT 逐页内容 · ${option.dataset.format.toUpperCase()}`;
+    option.querySelector('span').textContent = '含逐页讲稿，PPT 主线暂未交付';
+  }
+  if (!menu.querySelector('[data-kind="references"]')) {
+    const references = document.createElement('button');
+    references.type = 'button';
+    references.setAttribute('role', 'menuitem');
+    references.dataset.kind = 'references';
+    references.dataset.format = 'json';
+    const title = document.createElement('strong');
+    title.textContent = '参考文献 · JSON';
+    const description = document.createElement('span');
+    description.textContent = '下载本次交付的参考文献与证据记录';
+    references.append(title, description);
+    menu.append(references);
+  }
 }
 function currentFilename() {
   const prefix = state.production ? (state.topic || state.taskId) : '慢性植入神经接口';
@@ -398,8 +435,13 @@ async function loadDelivery() {
       document.title = `${delivery.topic || '调研交付'}｜调研交付台`;
       const account = document.querySelector('.header-action');
       if (account) { account.textContent = '已验证邮箱'; account.classList.remove('login-pending'); account.removeAttribute('aria-disabled'); account.removeAttribute('title'); }
-      document.querySelector('.boundary-note h2').textContent = '内容已完成，引用边界仍需核对。';
-      document.querySelector('.boundary-note p').textContent = '本页读取当前账户的私有交付结果。报告与 PPT 使用同一套核验证据；正式提交课程或比赛前，仍应复核原文与图片许可。';
+      state.deliveryNotice = partialDeliveryNotice(delivery);
+      const partial = Boolean(state.deliveryNotice);
+      if (partial) showPartialDeliveryDownloads();
+      document.querySelector('.boundary-note h2').textContent = partial ? '部分交付 · PPT 主线待核验' : '内容已完成，引用边界仍需核对。';
+      document.querySelector('.boundary-note p').textContent = partial
+        ? state.deliveryNotice
+        : '本页读取当前账户的私有交付结果。报告与 PPT 使用同一套核验证据；正式提交课程或比赛前，仍应复核原文与图片许可。';
       document.querySelector('.boundary-note').hidden = false;
       document.querySelector('.delivery-toolbar').hidden = false;
       const footerCopy = document.querySelector('footer p');
