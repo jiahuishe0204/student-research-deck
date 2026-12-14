@@ -363,7 +363,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                             except Exception as exc:
                                 results.append({"query": "Patsnap: " + patsnap_query, "records": [],
                                                 "errors": [{"source": "Patsnap", "error": type(exc).__name__}]})
-                    output = merge_search_results(results, 24)
+                    output = merge_search_results(results, 24 if tier == "deep" else 12, distribute=True)
                 else:
                     output = search_all(query, per_source=6,
                                         patent_client=patent_client, patent_query=epo_query)
@@ -373,18 +373,27 @@ class AppHandler(SimpleHTTPRequestHandler):
             if path == "/api/screen":
                 topic, plan, tier = body.get("topic"), body.get("plan"), body.get("tier", "fast")
                 candidates = body.get("candidates")
+                queries = body.get("queries") or []
+                if not isinstance(queries, list) or any(not isinstance(query, str) for query in queries):
+                    raise ValueError("已有检索式必须是字符串列表")
+                prior_search = self.server.task_store.get_task(task_id)["artifacts"].get("sources", {}).get("data", {})
+                prior_errors = prior_search.get("errors", [])
                 output, usage, candidates, search_update = screen_sources_with_quality(
                     self.server.workflow, topic, plan, candidates, tier,
-                    queries=body.get("queries") if body.get("supplement", True) else plan_search_queries(plan, topic, supplement=True, limit=3),
+                    queries=queries, supplement=body.get("supplement", True),
                 )
                 if search_update:
                     search_update["topic"] = topic
                     search_update["records"] = candidates
+                    search_update["errors"] = prior_errors + search_update["errors"]
                     self.server.task_store.record_event(task_id, "P2", "supplemental_search_completed", search_update, "sources")
                 else:
-                    self.server.task_store.record_event(task_id, "P2", "source_search_completed", {"topic": topic, "records": candidates, "query": "planned", "errors": []}, "sources")
+                    self.server.task_store.record_event(task_id, "P2", "source_search_completed",
+                        {"topic": topic, "records": candidates, "queries": queries, "errors": prior_errors}, "sources")
                 self.server.task_store.record_event(task_id, "P3", "screening_and_quality_checked", output, "screening")
-                self.send_json(HTTPStatus.OK, {"data": output, "usage": usage, "sources": candidates})
+                self.send_json(HTTPStatus.OK, {"data": output, "usage": usage, "sources": candidates,
+                                                "queries": search_update["queries"] if search_update else queries,
+                                                "errors": search_update["errors"] if search_update else prior_errors})
                 return
             if path == "/api/reassess-sources":
                 artifacts = self.server.task_store.get_task(task_id)["artifacts"]

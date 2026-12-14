@@ -41,11 +41,11 @@ class ResearchPipelineTests(unittest.TestCase):
                 patent_client=patent_client, environ={},
             )
 
-        # The shared minimum-source gate is now applied to fast reports too,
-        # so this one-record fixture triggers one supplemental query.
+        # The short alternate query adds no new source, so screening is reused.
         self.assertEqual(len(calls), 3)
         self.assertIs(calls[0][1]["patent_client"], patent_client)
         self.assertIsNone(calls[1][1]["patent_client"])
+        self.assertEqual(len({query for query, _ in calls}), 3)
         self.assertEqual(result["usage"]["total_tokens"], 17)
         self.assertEqual(result["sources"]["records"][0]["source_id"], "PMID:1")
         self.assertEqual(result["screening"]["quality_gate"]["usable_count"], 1)

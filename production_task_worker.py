@@ -56,11 +56,17 @@ def _dispatch(workflow, job, root):
                                 root=Path(root)), {
             "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "attempts": 0,
         }
-    screening, usage, sources, _ = screen_sources_with_quality(
+    search = payload.get("search") or {}
+    screening, usage, sources, supplement = screen_sources_with_quality(
         workflow, payload["topic"], payload["plan"], payload["sources"], payload["tier"],
-        queries=(payload.get("search") or {}).get("queries", []),
+        queries=search.get("queries", []),
+        prior_screening=payload.get("prior_screening"),
     )
-    return {"screening": screening, "sources": sources}, usage
+    data = {"screening": screening, "sources": sources}
+    if supplement:
+        data["retrieval"] = {"queries": supplement["queries"],
+                             "errors": search.get("errors", []) + supplement["errors"]}
+    return data, usage
 
 
 def execute_next_job(queue, workflow, *, root=None, advance_job=advance, publisher_factory=None):

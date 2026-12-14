@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import datetime, timezone
 
@@ -65,7 +66,7 @@ class ProductionTaskQueueTests(unittest.TestCase):
         self.assertEqual(connection.rollbacks, 1)
 
     def test_owner_fast_lane_can_retry_without_claiming_existing_entitlement(self):
-        connection = Connection([("failed", "P2", "fast"), ("job-1", "permanent_failed")])
+        connection = Connection([("failed", "P2", "fast"), ("job-1", "permanent_failed", {}, None)])
         result = PostgresTaskQueue(
             connection, owner_unlimited_fast_user_ids={"owner-user"}
         ).retry_failed_task(user_id="owner-user", task_id="TASK-1")
@@ -143,7 +144,7 @@ class ProductionTaskQueueTests(unittest.TestCase):
 
     def test_retry_failed_task_requeues_only_the_failed_checkpoint(self):
         connection = Connection([
-            ("failed", "P6", "fast"), ("job-p6", "permanent_failed"), ("available", None),
+            ("failed", "P6", "fast"), ("job-p6", "permanent_failed", {}, None), ("available", None),
         ])
         result = PostgresTaskQueue(connection).retry_failed_task(user_id="u1", task_id="TASK-1")
         self.assertEqual(result, {"task_id": "TASK-1", "status": "queued", "current_stage": "P6"})
@@ -159,6 +160,96 @@ class ProductionTaskQueueTests(unittest.TestCase):
         with self.assertRaises(TaskNotRetryable):
             PostgresTaskQueue(connection).retry_failed_task(user_id="u1", task_id="TASK-1")
         self.assertEqual(connection.rollbacks, 1)
+
+    def test_retry_p3_quality_checkpoint_adds_a_same_task_pending_job(self):
+        payload = {"topic": "cell counting", "tier": "fast", "plan": {"questions": []},
+                   "intent": {"confirmed": True},
+                   "sources": [{"source_id": "old"}], "search": {"queries": ["initial"]}}
+        checkpoint = {"data": {"sources": [{"source_id": "retained"}],
+                               "screening": {"quality_gate": {"passed": False}},
+                               "retrieval": {"queries": ["previous", "additional"], "errors": []}}}
+        connection = Connection([
+            ("failed", "P3", "fast"), ("checkpoint", "succeeded", payload, checkpoint),
+            ("available", None), ("new-job",),
+        ])
+
+        result = PostgresTaskQueue(connection).retry_failed_task(user_id="u1", task_id="TASK-1")
+
+        self.assertEqual(result, {"task_id": "TASK-1", "status": "queued", "current_stage": "P3"})
+        calls = connection.cursor_value.calls
+        sql, params = next((sql, params) for sql, params in calls if "INSERT INTO research_task_jobs" in sql)
+        self.assertIn("'pending'", sql)
+        self.assertEqual(params[1:4], ("TASK-1", "P3:screen:supplement:1", "P3"))
+        recovery = json.loads(params[4])
+        self.assertEqual(recovery, {
+            **payload, "mode": "screen", "source_recovery_round": 1,
+            "source_checkpoint_job_id": "checkpoint", "sources": checkpoint["data"]["sources"],
+            "prior_screening": checkpoint["data"]["screening"],
+            "search": {"queries": ["initial", "additional"], "errors": []},
+        })
+        self.assertFalse(any("UPDATE research_task_jobs" in sql for sql, _ in calls))
+        self.assertTrue(any("state='reserved'" in sql for sql, _ in calls))
+        self.assertEqual(connection.commits, 1)
+
+    def test_retry_p3_quality_checkpoint_recovers_legacy_query_history(self):
+        payload = {
+            "topic": "cell counting", "search": {"queries": ["counting alternate"]},
+            "plan": {"search_concepts": {
+                "first": ["counting", "counting alternate"],
+                "second": ["imaging", "imaging alternate"],
+                "third": ["microscopy", "microscopy alternate"],
+            }},
+        }
+        checkpoint = {"data": {"sources": [], "screening": {"quality_gate": {"passed": False}}}}
+        connection = Connection([("failed", "P3", "fast"), ("checkpoint", "succeeded", payload, checkpoint),
+                                 ("new-job",)])
+        queue = PostgresTaskQueue(connection, owner_unlimited_fast_user_ids={"u1"})
+
+        queue.retry_failed_task(user_id="u1", task_id="TASK-1")
+
+        params = next(params for sql, params in connection.cursor_value.calls
+                      if "INSERT INTO research_task_jobs" in sql)
+        self.assertEqual(json.loads(params[-1])["search"]["queries"],
+                         ["counting alternate", "imaging alternate", "microscopy alternate"])
+
+    def test_retry_refuses_a_second_p3_recovery(self):
+        checkpoint = {"data": {"sources": [], "screening": {"quality_gate": {"passed": False}}}}
+        connection = Connection([("failed", "P3", "fast"),
+                                 ("checkpoint", "succeeded", {"source_recovery_round": 1}, checkpoint)])
+
+        with self.assertRaises(TaskNotRetryable):
+            PostgresTaskQueue(connection).retry_failed_task(user_id="u1", task_id="TASK-1")
+
+        self.assertEqual(len(connection.cursor_value.calls), 2)
+        self.assertEqual((connection.commits, connection.rollbacks), (0, 1))
+
+    def test_retry_p3_does_not_create_a_job_for_a_different_owner(self):
+        connection = Connection([None])
+
+        with self.assertRaises(LookupError):
+            PostgresTaskQueue(connection).retry_failed_task(user_id="different-user", task_id="TASK-1")
+
+        (sql, params), = connection.cursor_value.calls
+        self.assertIn("user_id=%s FOR UPDATE", sql)
+        self.assertEqual(params, ("TASK-1", "different-user"))
+        self.assertEqual((connection.commits, connection.rollbacks), (0, 1))
+
+    def test_retry_requeues_only_the_transition_after_other_successful_work(self):
+        connection = Connection([
+            ("failed", "P4", "fast"), ("checkpoint", "succeeded", {}, {"data": {"evidence": []}}),
+            ("reserved", "TASK-1"),
+        ])
+
+        result = PostgresTaskQueue(connection).retry_failed_task(user_id="u1", task_id="TASK-1")
+
+        self.assertEqual(result["current_stage"], "P4")
+        sql, params = next((sql, params) for sql, params in connection.cursor_value.calls
+                           if "UPDATE research_task_jobs" in sql)
+        self.assertIn("transition_status='pending'", sql)
+        self.assertIn("status='succeeded'", sql)
+        self.assertNotIn("result=", sql)
+        self.assertEqual(params, ("checkpoint",))
+        self.assertEqual((connection.commits, connection.rollbacks), (1, 0))
 
     def test_progress_is_owner_scoped_and_returns_latest_stage_result(self):
         connection = Connection([("TASK-1", "CRISPR", "fast", "running", "P1",
@@ -188,7 +279,7 @@ class ProductionTaskQueueTests(unittest.TestCase):
 
     def test_retry_failed_task_requeues_only_the_failed_checkpoint(self):
         connection = Connection([
-            ("failed", "P6", "fast"), ("job-p6", "permanent_failed"), ("available", None),
+            ("failed", "P6", "fast"), ("job-p6", "permanent_failed", {}, None), ("available", None),
         ])
         result = PostgresTaskQueue(connection).retry_failed_task(user_id="u1", task_id="TASK-1")
         self.assertEqual(result, {"task_id": "TASK-1", "status": "queued", "current_stage": "P6"})

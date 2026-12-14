@@ -2,9 +2,12 @@
 
 import os
 import re
+from copy import deepcopy
+from itertools import zip_longest
 
 from retrieval import (hydrate_frontiers_full_text, merge_source_records, search_all,
                        search_europe_pmc, search_patsnap_literature)
+from workflow_validation import validate_screen
 
 
 def _phrases(value):
@@ -60,9 +63,46 @@ def plan_patsnap_queries(plan, fallback, *, supplement=False, limit=2):
     return list(dict.fromkeys(explicit))[:limit] or [str(fallback).strip()]
 
 
-def merge_search_results(results, limit=30):
+def _query_key(query):
+    return " ".join(query.casefold().split())
+
+
+def plan_supplemental_queries(plan, topic, previous_queries):
+    """Use at most two new queries and keep an anchor from the approved topic."""
+    used = {_query_key(query) for query in previous_queries if isinstance(query, str)}
+    used.update(map(_query_key, plan_search_queries(plan, topic)))
+    alternate = plan_search_queries(plan, topic, supplement=True, limit=6)
+    groups = plan.get("search_concepts", {})
+    core = _phrases(groups.get("core_terms", [])) if isinstance(groups, dict) else []
+    if len(core) >= 2:
+        details = [_phrases(terms) for name, terms in groups.items()
+                   if name not in ("core_terms", "patsnap_terms")]
+        broadened = ['"%s" AND "%s"' % (core[0], terms[0]) for terms in details if terms]
+        broadened += ['"%s" AND "%s"' % (core[0], term) for term in core[1:3]]
+    else:
+        broadened = []
+    queries = []
+    for query in alternate[:1] + broadened + alternate[1:]:
+        key = _query_key(query)
+        if key not in used:
+            queries.append(query)
+            used.add(key)
+        if len(queries) == 2:
+            break
+    return queries
+
+
+def merge_search_results(results, limit=30, *, distribute=False):
     """Merge duplicate representations conservatively and retain source provenance."""
-    merged = merge_source_records([record for result in results for record in result.get("records", [])])
+    batches = [result.get("records", []) for result in results]
+    if distribute:
+        # Give each query a chance before applying the candidate cap.
+        batches = [sorted(batch, key=lambda record: bool(record.get("abstract") or record.get("full_text")),
+                          reverse=True) for batch in batches]
+        records = [record for row in zip_longest(*batches) for record in row if record is not None]
+    else:
+        records = [record for batch in batches for record in batch]
+    merged = merge_source_records(records)
     return {
         "query": " | ".join(item.get("query", "") for item in results),
         "queries": [item.get("query", "") for item in results],
@@ -71,42 +111,150 @@ def merge_search_results(results, limit=30):
     }
 
 
-def screen_sources_with_quality(workflow, topic, plan, candidates, tier="fast", queries=None):
+def _gate_rank(plan, candidates, kept, tier):
+    gate = assess_source_quality(plan, candidates, {"decisions": kept}, tier)
+    return (-len(gate["problems"]), -len(gate["uncovered_question_ids"]),
+            min(gate["usable_count"], 10 if tier == "deep" else 8),
+            min(gate["primary_count"], 3 if tier == "deep" else 2),
+            bool(gate["full_text_count"]))
+
+
+def _merge_screening(initial, extra, candidates, tier, plan):
+    previous = {item["source_id"]: item for item in initial["decisions"]}
+    updated = {item["source_id"]: item for item in extra["decisions"]}
+    decisions = [dict(updated.get(record["source_id"]) or previous[record["source_id"]])
+                 for record in candidates]
+    open_issues = [issue for batch in (initial, extra) for issue in batch["summary"].get("open_issues", [])]
+    combined = {**extra, "decisions": decisions,
+                "summary": {**extra["summary"], "open_issues": list(dict.fromkeys(open_issues))}}
+    return limit_screening_sources(combined, candidates, tier, plan)
+
+
+def limit_screening_sources(screening, candidates, tier, plan):
+    """Choose from model-approved keeps while retaining the quality requirements."""
+    decisions = screening["decisions"]
+    usable = {item["source_id"] for item in candidates if item.get("abstract") or item.get("full_text")}
+    keep_max = 12 if tier == "deep" else 8
+    kept = sorted((item for item in decisions if item["status"] == "keep"), key=lambda item: (
+        item["source_id"] in usable,
+        item.get("relevance_score", 0), item.get("priority") == "high",
+    ), reverse=True)
+    selected, overflow = kept[:keep_max], kept[keep_max:]
+    score = _gate_rank(plan, candidates, selected, tier)
+    # Preserve prior keeps unless a replacement improves a failed requirement.
+    while overflow and score[0] < 0:
+        best = None
+        for index, item in enumerate(selected):
+            for position, incoming in enumerate(overflow):
+                trial = selected[:index] + [incoming] + selected[index + 1:]
+                rank = _gate_rank(plan, candidates, trial, tier)
+                if rank > score and (best is None or rank > best[0]):
+                    best = rank, index, position
+        if best is None:
+            break
+        score, index, position = best
+        selected[index], overflow[position] = overflow[position], selected[index]
+    for item in overflow:
+        item.update(status="reserve", reason="合并补搜结果后已达本版本保留上限。")
+    return validate_screen(screening, [item["source_id"] for item in candidates], keep_max)
+
+
+def _screening_inputs(record):
+    return tuple(record.get(key) for key in (
+        "title", "abstract", "year", "access", "publication_types", "source_type", "publication_level",
+    ))
+
+
+def _preserve_screened_source_ids(before, merged):
+    selected = {record["source_id"] for record in merged}
+    for record in merged:
+        source_id = record["source_id"]
+        if source_id in before:
+            continue
+        aliases = {item.get("source_id") for item in record.get("source_records", [])}
+        previous = (aliases & before.keys()) - selected
+        if len(previous) == 1:
+            record["source_id"] = previous.pop()
+            selected.add(record["source_id"])
+    return merged
+
+
+def screen_sources_with_quality(workflow, topic, plan, candidates, tier="fast", queries=None, *,
+                                supplement=True, search_fn=None, patsnap_search_fn=None, environ=None,
+                                prior_screening=None):
     """Run the same screening, enrichment and supplement policy in local and cloud paths."""
-    output, usage = workflow.screen_sources(topic, plan, candidates, tier)
-    candidates, enrichment = enrich_kept_open_full_text(candidates, output)
+    search_fn = search_fn or search_all
+    patsnap_search_fn = patsnap_search_fn or search_patsnap_literature
+    environ = os.environ if environ is None else environ
+    if not isinstance(candidates, list):
+        raise ValueError("候选资料必须是列表")
+    if prior_screening is not None:
+        output = {key: deepcopy(prior_screening[key]) for key in
+                  ("screening_version", "topic", "decisions", "summary")}
+        validate_screen(output, [item["source_id"] for item in candidates], 12 if tier == "deep" else 8)
+        usage = {key: 0 for key in ("prompt_tokens", "completion_tokens", "total_tokens", "attempts")}
+    elif candidates:
+        output, usage = workflow.screen_sources(topic, plan, candidates, tier)
+    else:
+        output = {"screening_version": "P3-batched-1.0", "topic": topic, "decisions": [],
+                  "summary": {"candidate_count": 0, "keep_count": 0, "reserve_count": 0,
+                              "drop_count": 0, "open_issues": ["首轮未检索到可筛选来源"]}}
+        usage = {key: 0 for key in ("prompt_tokens", "completion_tokens", "total_tokens", "attempts")}
+    if prior_screening is not None and prior_screening.get("full_text_enrichment"):
+        enrichment = deepcopy(prior_screening["full_text_enrichment"])
+    else:
+        candidates, enrichment = enrich_kept_open_full_text(candidates, output)
     quality = assess_source_quality(plan, candidates, output, tier)
     search_update = None
-    if not quality["passed"]:
-        previous_queries = set(queries or [])
-        extra_queries = [item for item in plan_search_queries(plan, topic, supplement=True, limit=3)
-                         if item not in previous_queries][:2]
+    if supplement and not quality["passed"]:
+        previous_queries = list(queries or [])
+        extra_queries = plan_supplemental_queries(plan, topic, previous_queries)
         if extra_queries:
-            extra_results = [search_all(item, per_source=4, include_patsnap=False)
+            extra_results = [search_fn(item, per_source=4, include_patsnap=False)
                              for item in extra_queries]
-            if os.environ.get("PATSNAP_API_KEY", "").strip():
+            if environ.get("PATSNAP_API_KEY", "").strip():
+                known = set(map(_query_key, previous_queries))
+                known.update(_query_key("Patsnap: " + query) for query in plan_patsnap_queries(plan, topic))
                 for patsnap_query in plan_patsnap_queries(plan, topic, supplement=True, limit=1):
+                    label = "Patsnap: " + patsnap_query
+                    if _query_key(label) in known:
+                        continue
                     try:
-                        extra_results.append({"query": "Patsnap: " + patsnap_query,
-                                              "records": search_patsnap_literature(patsnap_query, 1),
+                        extra_results.append({"query": label, "records": patsnap_search_fn(patsnap_query, 1),
                                               "errors": []})
                     except Exception as exc:
-                        extra_results.append({"query": "Patsnap: " + patsnap_query, "records": [],
+                        extra_results.append({"query": label, "records": [],
                                               "errors": [{"source": "Patsnap", "error": type(exc).__name__}]})
             search_update = merge_search_results(
-                [{"query": "previous", "records": candidates, "errors": []}] + extra_results, 30)
-            updated = search_update["records"]
-            if {item["source_id"] for item in updated} != {item["source_id"] for item in candidates}:
-                candidates = updated
-                output, additional_usage = workflow.screen_sources(topic, plan, candidates, tier)
-                candidates, additional_enrichment = enrich_kept_open_full_text(candidates, output)
+                [{"query": "previous", "records": candidates, "errors": []}] + extra_results,
+                len(candidates) + sum(len(batch.get("records", [])) for batch in extra_results))
+            search_update["queries"] = list(dict.fromkeys(previous_queries + [item["query"] for item in extra_results]))
+            search_update["query"] = " | ".join(search_update["queries"])
+            before = {item["source_id"]: _screening_inputs(item) for item in candidates}
+            candidates = _preserve_screened_source_ids(before, search_update["records"])
+            prior_kept = {item["source_id"] for item in output["decisions"] if item["status"] == "keep"}
+            candidates = sorted(candidates, key=lambda record: (
+                record["source_id"] in prior_kept,
+                record["source_id"] not in before and bool(record.get("abstract") or record.get("full_text")),
+                bool(record.get("abstract") or record.get("full_text")),
+            ), reverse=True)[:30]
+            changed = [item for item in candidates if before.get(item["source_id"]) != _screening_inputs(item)]
+            if changed:
+                extra, additional_usage = workflow.screen_sources(topic, plan, changed, tier)
+                hydrated, additional_enrichment = enrich_kept_open_full_text(changed, extra)
+                hydrated_by_id = {item["source_id"]: item for item in hydrated}
+                candidates = [hydrated_by_id.get(item["source_id"], item) for item in candidates]
                 enrichment["lookups"] += additional_enrichment["lookups"]
                 enrichment["publisher_lookups"] = enrichment.get("publisher_lookups", 0) + additional_enrichment.get("publisher_lookups", 0)
                 enrichment["enriched_source_ids"].extend(additional_enrichment["enriched_source_ids"])
                 enrichment["errors"].extend(additional_enrichment["errors"])
                 for key in ("prompt_tokens", "completion_tokens", "total_tokens", "attempts"):
                     usage[key] = usage.get(key, 0) + additional_usage.get(key, 0)
-                quality = assess_source_quality(plan, candidates, output, tier)
+            else:
+                extra = {**output, "decisions": []}
+            if changed or len(before) != len(candidates):
+                output = _merge_screening(output, extra, candidates, tier, plan)
+            quality = assess_source_quality(plan, candidates, output, tier)
     output["quality_gate"] = quality
     output["full_text_enrichment"] = enrichment
     if search_update:
@@ -187,8 +335,12 @@ def enrich_kept_open_full_text(records, screening, max_lookups=8, max_publisher_
             except Exception as exc:
                 errors.append({"source_id": record.get("source_id"), "error": type(exc).__name__})
         if match:
+            merged = merge_source_records([record, match])
+            if len(merged) == 1:
+                record.update(merged[0], source_id=record["source_id"])
             for field in ("pmcid", "access", "url", "source"):
                 record[field] = match[field]
+            record["reading_scope"] = "full_text"
             if len(str(match.get("abstract") or "")) > len(str(record.get("abstract") or "")):
                 record["abstract"] = match["abstract"]
             record["also_found_in"] = list(dict.fromkeys((record.get("also_found_in") or []) + ["Europe PMC"]))

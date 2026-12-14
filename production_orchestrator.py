@@ -28,7 +28,13 @@ def _data(result):
 def _one(queue, task_id, stage, job_key=None):
     jobs = queue.stage_jobs(task_id=task_id, stage=stage)
     if job_key is not None:
-        jobs = [item for item in jobs if item["job_key"] == job_key]
+        if stage == "P3" and job_key == "P3:screen":
+            jobs = [item for item in jobs if item["job_key"] == job_key
+                    or item["job_key"].startswith("P3:screen:supplement:")]
+            jobs = sorted(jobs, key=lambda item: int(item["job_key"].rsplit(":", 1)[-1])
+                          if item["job_key"] != job_key else 0)[-1:]
+        else:
+            jobs = [item for item in jobs if item["job_key"] == job_key]
     if len(jobs) != 1 or jobs[0]["status"] != "succeeded":
         raise RuntimeError("%s 阶段结果尚未就绪" % stage)
     return jobs[0]
@@ -101,7 +107,7 @@ def retrieve_sources(topic, plan, tier, *, root):
             except Exception as exc:
                 batches.append({"query": "Patsnap: " + query, "records": [],
                                 "errors": [{"source": "Patsnap", "error": type(exc).__name__}]})
-    result = merge_search_results(batches, 24 if tier == "deep" else 12)
+    result = merge_search_results(batches, 24 if tier == "deep" else 12, distribute=True)
     result["topic"] = topic
     return result
 
@@ -148,6 +154,7 @@ def advance(queue, job, result, *, root, publisher=None):
         p1 = _one(queue, task_id, "P1")
         p2 = _one(queue, task_id, "P2")
         p3 = _one(queue, task_id, "P3", "P3:screen")
+        screened_sources = _data(p3["result"]).get("sources", p3["payload"]["sources"])
         groups = [_data(item["result"]) for item in p4_jobs]
         evidence = [record for group in groups for record in group.get("evidence_records", [])]
         figures = [record for group in groups for record in group.get("figure_records", [])]
@@ -157,7 +164,7 @@ def advance(queue, job, result, *, root, publisher=None):
             "intent": _data(p1["result"]), "plan": _data(p2["result"]),
             "evidence": evidence, "evidence_contexts": [{"source_id": group.get("source_id"),
                 "reading_scope": group.get("reading_scope")} for group in groups],
-            "figure_records": figures, "sources": p3["payload"]["sources"],
+            "figure_records": figures, "sources": screened_sources,
             "tier": p3["payload"]["tier"],
         })
         return "P5"

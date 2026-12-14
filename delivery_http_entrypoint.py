@@ -66,7 +66,18 @@ def _services(path):  # pragma: no cover - real SCF smoke path
     auth = SessionAuthenticator(connection, common.identity_secret)
     services = {"connection": connection, "auth": auth}
     if path.rstrip("/").endswith("/tasks") or "/tasks/" in path:
-        services["tasks"] = PostgresTaskQueue(connection)
+        # Resolve the protected owner allowlist to the existing verified accounts.
+        # Hash addresses with the same identity key; never expose them to the browser or logs.
+        owner_emails = [item.strip() for item in
+                        os.environ.get("OWNER_UNLIMITED_FAST_EMAILS", "").split(",")
+                        if item.strip()]
+        owner_user_ids = {
+            user_id for email in owner_emails
+            if (user_id := repository.user_id_for_email_hash(vault.email_hash(email)))
+        }
+        services["tasks"] = PostgresTaskQueue(
+            connection, owner_unlimited_fast_user_ids=owner_user_ids
+        )
     if "/auth/otp/" in path:
         services["otp"] = OtpService(connection, repository, vault, common.identity_secret)
     if path.endswith("/delivery/download"):
