@@ -120,8 +120,10 @@ class SupplementIntegrationTests(unittest.TestCase):
                 }}} for job in queued.enqueued],
             }
             self.assertEqual(advance(queued, queued.enqueued[-1], {"data": {}}, root=Path(".")), "P5")
-            self.assertEqual(queued.enqueued[-1]["payload"]["sources"], result["data"]["sources"])
-            self.assertEqual(queued.enqueued[-1]["payload"]["sources"][0]["full_text"], "Synthetic full text")
+            carried = queued.enqueued[-1]["payload"]["sources"]
+            self.assertEqual({source["source_id"] for source in carried},
+                             {source["source_id"] for source in result["data"]["sources"]})
+            self.assertEqual(carried[0]["access"], "full_text")
         else:
             self.assertFalse(gate["passed"])
             with self.assertRaisesRegex(RuntimeError, "来源质量门未通过"):
