@@ -64,7 +64,7 @@ class PostgresTaskQueue:
                 row = cursor.fetchone()
                 if not row or row[0] != "available":
                     raise FreeEntitlementUnavailable("当前账户没有可用的首次免费资格")
-                cursor.execute(
+            cursor.execute(
                 """INSERT INTO research_tasks
                        (task_id,user_id,topic,tier,status,current_stage,expires_at)
                      VALUES (%s,%s,%s,%s,'queued','P1',CURRENT_TIMESTAMP + INTERVAL '7 days')""",
@@ -76,7 +76,7 @@ class PostgresTaskQueue:
                          WHERE user_id=%s AND state='available'""",
                     (task_id, str(user_id)),
                 )
-                if confirmed_intent is None:
+            if confirmed_intent is None:
                 cursor.execute(
                     """INSERT INTO research_task_jobs
                            (job_id,task_id,job_key,stage,status,payload)
@@ -195,8 +195,8 @@ class PostgresTaskQueue:
                         )
                     elif not (state == "reserved" and str(reserved_task) == str(task_id)):
                         raise FreeEntitlementUnavailable("账号的首次免费资格当前不可用于恢复此任务")
-    
-                cursor.execute(
+
+            cursor.execute(
                 """UPDATE research_task_jobs
                       SET status='pending',attempt=0,result=NULL,error_code=NULL,
                           available_at=CURRENT_TIMESTAMP,lease_token=NULL,lease_until=NULL,
