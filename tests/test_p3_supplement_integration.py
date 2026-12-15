@@ -1,6 +1,7 @@
 """Exercise the same new topic through the Worker and blue/green P3 entrypoints."""
 
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ from research_sources import (
     plan_supplemental_queries, screen_sources_with_quality,
 )
 from scf_transition import plan_next_stage
-from test_production_orchestrator import Queue
+from tests.test_production_orchestrator import Queue
 
 
 TOPIC = "用数字图像测量单片植物叶面积的准确性"
@@ -163,3 +164,38 @@ class SupplementIntegrationTests(unittest.TestCase):
         self.assertEqual(sources[0]["source_id"], "FIXTURE-2")
         self.assertEqual(set(sources[0]["also_found_in"]), {"Crossref", "PubMed"})
         self.assertEqual(screening["decisions"][0]["source_id"], "FIXTURE-2")
+
+    def test_recovery_reuses_saved_screening_without_overwriting_checkpoint(self):
+        sources = merge_source_records([record(n) for n in range(1, 4)])
+        prior, _ = ScreeningModel().screen_sources(TOPIC, PLAN, sources, "fast")
+        prior["full_text_enrichment"] = {
+            "lookups": 0, "publisher_lookups": 0, "enriched_source_ids": [], "errors": [],
+        }
+        snapshot = deepcopy(prior)
+        workflow = ScreeningModel()
+        screening, usage, _, _ = screen_sources_with_quality(
+            workflow, TOPIC, PLAN, sources, environ={}, prior_screening=prior,
+            search_fn=lambda query, **opts: {"query": query, "records": [
+                record(n) for n in range(4, 9)
+            ], "errors": []},
+        )
+        self.assertEqual(workflow.batches, [[f"FIXTURE-{n}" for n in range(4, 9)]])
+        self.assertEqual(usage["total_tokens"], 5)
+        self.assertEqual(prior, snapshot)
+        self.assertTrue(screening["quality_gate"]["passed"])
+
+    def test_full_old_candidate_pool_leaves_room_for_new_recovery_sources(self):
+        sources = merge_source_records([record(n) for n in range(1, 31)])
+        prior, _ = ScreeningModel().screen_sources(TOPIC, PLAN, sources, "fast")
+        for item in prior["decisions"][3:]:
+            item.update(status="drop", question_ids=[])
+        prior["summary"].update(keep_count=3, drop_count=27)
+        workflow = ScreeningModel()
+        screening, _, final, _ = screen_sources_with_quality(
+            workflow, TOPIC, PLAN, sources, environ={}, prior_screening=prior,
+            search_fn=lambda query, **opts: {"query": query,
+                "records": [record(n) for n in range(31, 36)], "errors": []},
+        )
+        self.assertEqual(len(final), 30)
+        self.assertEqual(workflow.batches, [[f"FIXTURE-{n}" for n in range(31, 36)]])
+        self.assertTrue(screening["quality_gate"]["passed"])

@@ -28,7 +28,13 @@ def _data(result):
 def _one(queue, task_id, stage, job_key=None):
     jobs = queue.stage_jobs(task_id=task_id, stage=stage)
     if job_key is not None:
-        jobs = [item for item in jobs if item["job_key"] == job_key]
+        if stage == "P3" and job_key == "P3:screen":
+            jobs = [item for item in jobs if item["job_key"] == job_key
+                    or item["job_key"].startswith("P3:screen:supplement:")]
+            jobs = sorted(jobs, key=lambda item: int(item["job_key"].rsplit(":", 1)[-1])
+                          if item["job_key"] != job_key else 0)[-1:]
+        else:
+            jobs = [item for item in jobs if item["job_key"] == job_key]
     if len(jobs) != 1 or jobs[0]["status"] != "succeeded":
         raise RuntimeError("%s 阶段结果尚未就绪" % stage)
     return jobs[0]

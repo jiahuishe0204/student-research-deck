@@ -53,6 +53,7 @@ def _dispatch(workflow, job, root):
     screening, usage, sources, supplement = screen_sources_with_quality(
         workflow, payload["topic"], payload["plan"], payload["sources"], payload["tier"],
         queries=search.get("queries", []),
+        prior_screening=payload.get("prior_screening"),
     )
     data = {"screening": screening, "sources": sources}
     if supplement:

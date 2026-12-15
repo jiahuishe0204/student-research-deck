@@ -2,6 +2,7 @@
 
 import os
 import re
+from copy import deepcopy
 from itertools import zip_longest
 
 from retrieval import (hydrate_frontiers_full_text, merge_source_records, search_all,
@@ -179,21 +180,30 @@ def _preserve_screened_source_ids(before, merged):
 
 
 def screen_sources_with_quality(workflow, topic, plan, candidates, tier="fast", queries=None, *,
-                                supplement=True, search_fn=None, patsnap_search_fn=None, environ=None):
+                                supplement=True, search_fn=None, patsnap_search_fn=None, environ=None,
+                                prior_screening=None):
     """Run the same screening, enrichment and supplement policy in local and cloud paths."""
     search_fn = search_fn or search_all
     patsnap_search_fn = patsnap_search_fn or search_patsnap_literature
     environ = os.environ if environ is None else environ
     if not isinstance(candidates, list):
         raise ValueError("候选资料必须是列表")
-    if candidates:
+    if prior_screening is not None:
+        output = {key: deepcopy(prior_screening[key]) for key in
+                  ("screening_version", "topic", "decisions", "summary")}
+        validate_screen(output, [item["source_id"] for item in candidates], 12 if tier == "deep" else 8)
+        usage = {key: 0 for key in ("prompt_tokens", "completion_tokens", "total_tokens", "attempts")}
+    elif candidates:
         output, usage = workflow.screen_sources(topic, plan, candidates, tier)
     else:
         output = {"screening_version": "P3-batched-1.0", "topic": topic, "decisions": [],
                   "summary": {"candidate_count": 0, "keep_count": 0, "reserve_count": 0,
                               "drop_count": 0, "open_issues": ["首轮未检索到可筛选来源"]}}
         usage = {key: 0 for key in ("prompt_tokens", "completion_tokens", "total_tokens", "attempts")}
-    candidates, enrichment = enrich_kept_open_full_text(candidates, output)
+    if prior_screening is not None and prior_screening.get("full_text_enrichment"):
+        enrichment = deepcopy(prior_screening["full_text_enrichment"])
+    else:
+        candidates, enrichment = enrich_kept_open_full_text(candidates, output)
     quality = assess_source_quality(plan, candidates, output, tier)
     search_update = None
     if supplement and not quality["passed"]:
@@ -216,11 +226,18 @@ def screen_sources_with_quality(workflow, topic, plan, candidates, tier="fast", 
                         extra_results.append({"query": label, "records": [],
                                               "errors": [{"source": "Patsnap", "error": type(exc).__name__}]})
             search_update = merge_search_results(
-                [{"query": "previous", "records": candidates, "errors": []}] + extra_results, 30)
+                [{"query": "previous", "records": candidates, "errors": []}] + extra_results,
+                len(candidates) + sum(len(batch.get("records", [])) for batch in extra_results))
             search_update["queries"] = list(dict.fromkeys(previous_queries + [item["query"] for item in extra_results]))
             search_update["query"] = " | ".join(search_update["queries"])
             before = {item["source_id"]: _screening_inputs(item) for item in candidates}
             candidates = _preserve_screened_source_ids(before, search_update["records"])
+            prior_kept = {item["source_id"] for item in output["decisions"] if item["status"] == "keep"}
+            candidates = sorted(candidates, key=lambda record: (
+                record["source_id"] in prior_kept,
+                record["source_id"] not in before and bool(record.get("abstract") or record.get("full_text")),
+                bool(record.get("abstract") or record.get("full_text")),
+            ), reverse=True)[:30]
             changed = [item for item in candidates if before.get(item["source_id"]) != _screening_inputs(item)]
             if changed:
                 extra, additional_usage = workflow.screen_sources(topic, plan, changed, tier)

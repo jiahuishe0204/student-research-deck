@@ -6,6 +6,7 @@ import json
 import uuid
 
 from production_artifacts import PPT_STORYLINE_CONTENT_STATUS, ppt_storyline_partial_metadata
+from research_sources import plan_search_queries
 from workflow_validation import validate_intent
 
 
@@ -23,6 +24,31 @@ class TaskNotRetryable(Exception):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _source_recovery_payload(job_id, payload, data):
+    recovery_round = payload.get("source_recovery_round", 0)
+    if recovery_round != 0:
+        raise TaskNotRetryable("该任务已使用一次来源补检恢复")
+    sources = data.get("sources")
+    if not isinstance(sources, list):
+        raise TaskNotRetryable("来源筛选检查点缺少候选来源")
+
+    search = dict(payload.get("search") or {})
+    queries = list(search.get("queries") or [])
+    retrieval = data.get("retrieval")
+    if isinstance(retrieval, dict) and isinstance(retrieval.get("queries"), list):
+        # Legacy results used "previous" as a merge label for the initial queries.
+        queries.extend(query for query in retrieval["queries"] if query != "previous")
+        search.update(retrieval)
+    else:
+        alternate = plan_search_queries(payload["plan"], payload["topic"], supplement=True, limit=3)
+        queries.extend([query for query in alternate if query not in queries][:2])
+    search["queries"] = list(dict.fromkeys(queries))
+
+    return {**payload, "mode": "screen", "sources": sources, "prior_screening": data["screening"],
+            "source_recovery_round": recovery_round + 1, "source_checkpoint_job_id": str(job_id),
+            "search": search}
 
 
 class PostgresTaskQueue:
@@ -169,18 +195,27 @@ class PostgresTaskQueue:
                 raise TaskNotRetryable("任务没有可恢复的失败阶段")
 
             cursor.execute(
-                """SELECT job_id,status,transition_status,transition_error
-                     FROM research_task_jobs
-                    WHERE task_id=%s AND stage=%s
-                      AND (status='permanent_failed' OR
-                           (status='succeeded' AND transition_status='done'
-                            AND transition_error IS NOT NULL))
-                    ORDER BY updated_at DESC LIMIT 1 FOR UPDATE""",
+                """SELECT job_id,status,payload,result FROM research_task_jobs
+                     WHERE task_id=%s AND stage=%s AND (
+                         status='permanent_failed' OR (
+                             status='succeeded' AND transition_status='done'
+                             AND transition_error IS NOT NULL
+                         )
+                     )
+                     ORDER BY updated_at DESC LIMIT 1 FOR UPDATE""",
                 (str(task_id), stage),
             )
             job = cursor.fetchone()
             if not job:
                 raise TaskNotRetryable("该阶段没有可安全重试的失败作业")
+
+            job_id, status, payload, result = job
+            recovery = None
+            if status == "succeeded" and stage == "P3":
+                data = (result or {}).get("data") or {}
+                screening = data.get("screening") or {}
+                if (screening.get("quality_gate") or {}).get("passed") is False:
+                    recovery = _source_recovery_payload(job_id, payload, data)
 
             owner_fast_access = task[2] == "fast" and str(user_id) in self.owner_unlimited_fast_user_ids
             if not owner_fast_access:
@@ -201,8 +236,21 @@ class PostgresTaskQueue:
                     elif not (state == "reserved" and str(reserved_task) == str(task_id)):
                         raise FreeEntitlementUnavailable("账号的首次免费资格当前不可用于恢复此任务")
 
-            if job[1] == "permanent_failed":
-                # Re-run failed model work from the saved inputs.
+            if recovery is not None:
+                job_key = "P3:screen:supplement:%d" % recovery["source_recovery_round"]
+                if not self._enqueue(cursor, task_id=task_id, job_key=job_key, stage=stage, payload=recovery):
+                    raise TaskNotRetryable("该任务已创建来源补检恢复作业")
+            elif status == "succeeded":
+                cursor.execute(
+                    """UPDATE research_task_jobs
+                          SET transition_status='pending',transition_attempts=0,transition_error=NULL,
+                              available_at=CURRENT_TIMESTAMP,lease_token=NULL,lease_until=NULL,
+                              updated_at=CURRENT_TIMESTAMP
+                        WHERE job_id=%s AND status='succeeded' AND transition_status='done'
+                          AND transition_error IS NOT NULL""",
+                    (str(job_id),),
+                )
+            else:
                 cursor.execute(
                     """UPDATE research_task_jobs
                           SET status='pending',attempt=0,result=NULL,error_code=NULL,
@@ -210,19 +258,7 @@ class PostgresTaskQueue:
                               transition_status='not_ready',transition_attempts=0,
                               transition_error=NULL,updated_at=CURRENT_TIMESTAMP
                         WHERE job_id=%s AND status='permanent_failed'""",
-                    (str(job[0]),),
-                )
-            else:
-                # Re-run only deterministic orchestration against the saved result;
-                # do not erase the result or incur another model call.
-                cursor.execute(
-                    """UPDATE research_task_jobs
-                          SET transition_status='pending',transition_attempts=0,
-                              transition_error=NULL,available_at=CURRENT_TIMESTAMP,
-                              lease_token=NULL,lease_until=NULL,updated_at=CURRENT_TIMESTAMP
-                        WHERE job_id=%s AND status='succeeded' AND transition_status='done'
-                          AND transition_error IS NOT NULL""",
-                    (str(job[0]),),
+                    (str(job_id),),
                 )
             cursor.execute(
                 """UPDATE research_tasks SET status='queued',updated_at=CURRENT_TIMESTAMP
