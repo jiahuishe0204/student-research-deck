@@ -43,7 +43,7 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/workspace" -v "$RUNNER_TEMP:/output" -w /workspace quay.io/pypa/manylinux2014_x86_64 bash -euc '
             git config --global --add safe.directory /workspace
             PY=/opt/python/cp313-cp313/bin/python
-            "$PY" -m pip install -r requirements-scf.txt --target /output/scf-deps
+            "$PY" -m pip install -r requirements-scf.txt -c requirements-scf-production-constraints.txt --target /output/scf-deps
             "$PY" scripts/build_scf_bundle.py --deps-dir /output/scf-deps --output /output/student-research-deck-scf-candidate.zip
             mkdir -p /output/scf-unpacked
             "$PY" -m zipfile -e /output/student-research-deck-scf-candidate.zip /output/scf-unpacked

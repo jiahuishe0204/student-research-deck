@@ -385,13 +385,17 @@ class PostgresDeliveryRepository:
         cursor = self.connection.cursor()
         cursor.execute(
             """
-            SELECT jsonb_build_object('artifact_id',a.artifact_id,'object_key',a.object_key,
-                       'status',a.status,'downloadable',a.downloadable,'expires_at',a.expires_at)
+            SELECT a.artifact_id,a.object_key,a.status,a.downloadable,a.expires_at
               FROM task_artifacts a JOIN research_tasks t ON t.task_id=a.task_id
              WHERE t.user_id=%s AND t.task_id=%s AND a.artifact_id=%s
                AND a.status='published' AND a.downloadable=TRUE AND a.expires_at>%s
             """, (str(user_id), task_id, str(artifact_id), now))
-        return _one(cursor)
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        # Keep TIMESTAMPTZ as the driver's timezone-aware datetime; JSONB would stringify it.
+        return {"artifact_id": str(row[0]), "object_key": row[1], "status": row[2],
+                "downloadable": row[3], "expires_at": row[4]}
 
     def enqueue_due_expiry_reminders(self, *, now, limit):
         # Reminder rows are scheduled atomically during publish. This query only
