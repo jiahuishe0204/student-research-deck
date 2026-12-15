@@ -18,8 +18,10 @@ class ProductionHomeAdapterTests(unittest.TestCase):
         self.assertIn('id="auth-code"', self.html)
 
     def test_form_starts_with_submission_disabled_and_connection_status(self):
-        self.assertRegex(self.html, r'<button class="primary" type="submit" disabled>')
+        self.assertRegex(self.html, r'<button class="primary" type="button" disabled hidden>')
         self.assertIn('id="service-status" role="status">正在连接服务…', self.html)
+        self.assertIn('https://researchdesk.cn/', self.html)
+        self.assertIn('staticPreview', self.script)
 
     def test_otp_and_mutating_requests_use_cookie_and_tab_scoped_csrf(self):
         self.assertIn("credentials:'include'", self.script)

@@ -13,7 +13,9 @@ class ProductionWebAdapterTests(unittest.TestCase):
 
     def test_task_query_uses_owner_scoped_production_delivery(self):
         self.assertIn("searchParams.get('task')", self.script)
-        self.assertIn("/delivery`, { credentials: 'include'", self.script)
+        self.assertIn("/tasks/${encodeURIComponent(taskId)}/${resource}", self.script)
+        self.assertIn("credentials: 'include', cache: 'no-store', signal: controller.signal", self.script)
+        self.assertIn("readSavedTask(taskId, 'delivery')", self.script)
         self.assertIn("final.final_report?.markdown", self.script)
         self.assertIn("pptToMarkdown(final.final_ppt", self.script)
 

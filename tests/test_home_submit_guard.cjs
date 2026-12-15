@@ -87,7 +87,7 @@ function home({url = remote, health, storage = {}} = {}) {
 }
 
 test('initial HTML disables native activation while the deferred bundle loads', () => {
-  assert.match(html, /<button class="primary" type="submit" disabled>/);
+  assert.match(html, /<button class="primary" type="button" disabled hidden>/);
   assert.match(html, /id="service-status" role="status">正在连接服务…/);
 });
 
@@ -217,4 +217,12 @@ test('file preview rejects programmatic submission before any network call', asy
   assert.deepEqual(Object.fromEntries(app.state), saved);
   assert.equal(app.submit.disabled, true);
   assert.match(app.get('#error').textContent, /文件预览/);
+});
+
+test('GitHub Pages preview never attempts network submission', async () => {
+  const app = home({url: 'https://example.github.io/project/', storage: saved, health: () => reply(gateway)});
+  await app.submitEvent();
+  assert.deepEqual(app.requests, []);
+  assert.equal(app.submit.disabled, true);
+  assert.equal(app.get('#service-status').textContent, '预览');
 });
