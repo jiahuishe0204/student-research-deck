@@ -230,6 +230,7 @@ async function fetchCurrentTask(){const response=await fetch(`/api/tasks/${encod
 function saveTaskSession(){if(currentTaskId&&currentTaskToken)sessionStorage.setItem(taskSessionKey,JSON.stringify({taskId:currentTaskId,token:currentTaskToken}));}
 function clearTaskSession(){sessionStorage.removeItem(taskSessionKey);sessionStorage.removeItem(productionTaskKey);currentTaskId=null;currentTaskToken=null;}
 function resetRunForNewTopic(){
+  productionSessionRecovery=false;productionRecoveryAction='continue';productionConfirmedClarification=null;
   clearTaskSession();currentSearchQueries=[];currentIntent=null;currentPlan=null;currentSources=[];currentScreening=null;currentEvidenceGroups=[];currentReport=null;currentPpt=null;taskPaused=false;
   $('#task-workspace').hidden=true;$('#plan-output').replaceChildren();
   document.querySelectorAll('.task-status li').forEach(item=>{item.className='';});document.querySelector('.progress-line i').style.width='0%';$('#task-status-title').textContent='等待开始新任务';

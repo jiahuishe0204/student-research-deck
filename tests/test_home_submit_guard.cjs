@@ -346,3 +346,29 @@ for (const method of ['otp', 'broadcast']) {
     assert.equal(app.state.get(taskKey), taskId);
   });
 }
+
+test('explicit new topic replaces poll recovery before email verification', async () => {
+  const app = home({
+    storage: {[taskKey]: taskId, research_csrf_token: 'old'}, health: () => reply(gateway),
+    intercept: route => route.endsWith('/progress')
+      ? reply({code: 'session_invalid', message: '需要验证'}, 401) : null,
+  });
+  await settled();
+  assert.equal(app.get('#production-auth').hidden, false);
+  assert.equal(app.state.has('research_csrf_token'), false);
+  app.get('#task').value = '用户明确提交的新主题';
+  await app.submitEvent();
+  assert.equal(app.state.get(topicKey), '用户明确提交的新主题');
+  assert.equal(app.state.has(taskKey), false);
+  app.get('#auth-email').value = 'reader@example.test';
+  await app.fire('#request-code');
+  app.get('#auth-code').value = '123456';
+  await app.fire('#verify-code');
+  await settled();
+  assert.equal(app.state.get(topicKey), '用户明确提交的新主题');
+  assert.equal(app.get('#intent-result').hidden, false);
+  assert.deepEqual(app.postRoutes(), ['/auth/otp/request', '/auth/otp/verify', '/api/intent']);
+  assert.equal(app.requests.filter(item => item.route === '/tasks').length, 0);
+  assert.equal(app.requests.filter(item => item.route.endsWith('/retry')).length, 0);
+  assert.equal(app.requests.filter(item => item.route.endsWith('/progress')).length, 1);
+});
