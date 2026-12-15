@@ -59,7 +59,7 @@ assert.equal(requested, undefined);
 assert.equal(saved.body, '完整 PPT');
 assert.equal(saved.filename, '任务主题-PPT内容包.md');
 
-function setupDeliveryReader(fetch, token = '') {
+function setupDeliveryReader(fetch, token = '', query = 'TASK-abc123abc123') {
   const nodes = new Map();
   const values = new Map();
   const handlers = new Map();
@@ -67,7 +67,9 @@ function setupDeliveryReader(fetch, token = '') {
     if (!nodes.has(key)) {
       nodes.set(key, {
         classList: { remove() {} },
-        setAttribute() {},
+        href: key === 'header .brand' ? './prototype.html#sample' : '',
+        attributes: {},
+        setAttribute(name, value) { this.attributes[name] = value; },
         removeAttribute() {},
         querySelector(selector) { return getNode(key + ' ' + selector); },
         addEventListener(name, callback) { handlers.set(key + ' ' + name, callback); },
@@ -80,7 +82,7 @@ function setupDeliveryReader(fetch, token = '') {
   const requests = [];
   const context = vm.createContext({
     URL, AbortController, setTimeout, clearTimeout,
-    location: { href: 'https://researchdesk.example/delivery.html?task=' + taskId },
+    location: { href: 'https://researchdesk.example/delivery.html' + (query ? '?task=' + encodeURIComponent(query) : '') },
     sessionStorage: {
       getItem: key => values.get(key),
       setItem: (key, value) => values.set(key, value),
@@ -187,4 +189,23 @@ test('an unavailable progress reply keeps the session, while authorization failu
   assert.equal(expired.getNode('delivery-login').hidden, false);
   assert.equal(expired.values.has('research_csrf_token'), false);
   assert.equal(expired.requests.length, 1);
+});
+
+test('task delivery brand returns to the workspace without claiming task ownership', async () => {
+  const reader = setupDeliveryReader(() => response({}, 401));
+  await reader.load();
+  const brand = reader.getNode('header .brand');
+  assert.equal(brand.href, './index.html');
+  assert.equal(brand.attributes['aria-label'], '返回调研工作台');
+  assert.equal(reader.values.has('research-delivery.production-task.v1'), false);
+  assert.equal(reader.requests.length, 0);
+});
+
+test('sample and invalid task links keep the prototype brand destination', async () => {
+  for (const query of ['', '../bad?task=other', 'TASK-<script>']) {
+    const reader = setupDeliveryReader(() => { throw new Error('unexpected request'); }, '', query);
+    await reader.load();
+    assert.equal(reader.getNode('header .brand').href, './prototype.html#sample');
+    assert.equal(reader.values.has('research-delivery.production-task.v1'), false);
+  }
 });

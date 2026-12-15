@@ -454,6 +454,11 @@ async function loadDelivery(justVerified = false) {
   byId('delivery-login').hidden = true; byId('load-error').hidden = true; byId('loading-state').hidden = false; byId('delivery-body').hidden = true; document.querySelector('.delivery-app').setAttribute('aria-busy', 'true');
   const taskId = new URL(location.href).searchParams.get('task') || '';
   const validTaskId = /^TASK-[A-Za-z0-9_-]{6,64}$/.test(taskId);
+  if (validTaskId) {
+    const brand = document.querySelector('header .brand');
+    brand.href = './index.html';
+    brand.setAttribute('aria-label', '返回调研工作台');
+  }
   if (taskId) {
     document.querySelector('.result-heading h1').textContent = '调研交付';
     document.title = '调研交付｜调研交付台';
