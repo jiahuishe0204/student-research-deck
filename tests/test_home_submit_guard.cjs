@@ -412,3 +412,77 @@ test('two failed health attempts leave saved state intact and stop', async () =>
   assert.deepEqual(app.requests.map(item => item.route), ['/api/health', '/api/health']);
   assert.match(app.get('#error').textContent, /刷新/);
 });
+
+for (const late of ['completed', 'unauthorized']) {
+  test('late old poll ' + late + ' cannot overwrite an explicitly submitted new topic', async () => {
+    let finishOld;
+    const app = home({
+      storage: {[taskKey]: taskId, research_csrf_token: 'old'}, health: () => reply(gateway),
+      intercept: route => route.endsWith('/progress') ? new Promise(resolve => { finishOld = resolve; }) : null,
+    });
+    await settled();
+    assert.equal(typeof finishOld, 'function');
+    app.get('#task').value = '新主题的研究草稿';
+    await app.submitEvent();
+    app.state.set('research_csrf_token', 'fresh');
+    const originalLocation = vm.runInContext('location.href', app.context);
+    finishOld(late === 'completed'
+      ? reply({data: {status: 'completed', current_stage: 'P9'}})
+      : reply({code: 'session_invalid', message: '旧请求未授权'}, 401));
+    await settled();
+    assert.equal(vm.runInContext('location.href', app.context), originalLocation);
+    assert.equal(vm.runInContext('productionSessionRecovery', app.context), false);
+    assert.equal(app.state.get('research_csrf_token'), 'fresh');
+    assert.equal(app.state.get(topicKey), '新主题的研究草稿');
+    assert.equal(app.state.has(taskKey), false);
+    assert.equal(app.requests.filter(item => item.route === '/tasks').length, 0);
+    assert.equal(app.requests.filter(item => item.route.endsWith('/progress')).length, 1);
+    assert.deepEqual(app.postRoutes(), ['/api/intent']);
+  });
+}
+
+test('an old poll 401 does not clear a newer login and retries only the progress GET', async () => {
+  let finishOld, reads = 0;
+  const app = home({
+    storage: {[taskKey]: taskId, research_csrf_token: 'old'}, health: () => reply(gateway),
+    intercept: route => {
+      if (!route.endsWith('/progress')) return null;
+      if (++reads === 1) return new Promise(resolve => { finishOld = resolve; });
+      return reply({data: {status: 'failed', current_stage: 'P3'}});
+    },
+  });
+  await settled();
+  app.broadcastVerified();
+  finishOld(reply({code: 'session_invalid', message: '旧请求未授权'}, 401));
+  await settled();
+  assert.equal(reads, 2);
+  assert.equal(app.state.get('research_csrf_token'), 'other-tab-csrf');
+  assert.equal(app.state.get(taskKey), taskId);
+  assert.equal(vm.runInContext('productionSessionRecovery', app.context), false);
+  assert.equal(app.get('#resume-task').hidden, false);
+  assert.deepEqual(app.postRoutes(), []);
+});
+
+test('an old poll cannot clear the polling guard for a newer task', async () => {
+  const nextId = 'TASK-123456abcdef';
+  let finishOld, finishNew;
+  const app = home({
+    storage: {[taskKey]: taskId, research_csrf_token: 'valid'}, health: () => reply(gateway),
+    intercept: route => {
+      if (route === '/tasks/' + taskId + '/progress') return new Promise(resolve => { finishOld = resolve; });
+      if (route === '/tasks/' + nextId + '/progress') return new Promise(resolve => { finishNew = resolve; });
+      return null;
+    },
+  });
+  await settled();
+  vm.runInContext("currentTaskId = '" + nextId + "'; pollProductionTask().catch(() => {});", app.context);
+  assert.equal(typeof finishNew, 'function');
+  finishOld(reply({data: {status: 'completed'}}));
+  await settled();
+  vm.runInContext('pollProductionTask()', app.context);
+  assert.equal(app.requests.filter(item => item.route.endsWith('/progress')).length, 2);
+  finishNew(reply({data: {status: 'failed', current_stage: 'P3'}}));
+  await settled();
+  assert.equal(vm.runInContext('productionPolling', app.context), false);
+  assert.deepEqual(app.postRoutes(), []);
+});

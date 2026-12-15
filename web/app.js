@@ -54,7 +54,7 @@ function renderSlidePreview(index,animate=false){
 }
 function showPreview(name){$('#preview-body').innerHTML=previews[name];document.querySelectorAll('.preview-tabs button').forEach(button=>button.classList.toggle('active',button.dataset.preview===name));if(name==='slides')renderSlidePreview(0);}
 async function request(path,payload){if(runtimeMode!=='local')throw new Error('本地接口仅供本机测试。');const headers={'Content-Type':'application/json'};if(currentTaskId&&currentTaskToken){headers['X-Task-ID']=currentTaskId;headers['X-Task-Token']=currentTaskToken;}const response=await fetch(path,{method:'POST',headers,body:JSON.stringify(payload)});const data=await response.json().catch(()=>({error:'服务返回格式异常'}));if(!response.ok)throw new Error(data.detail?`${data.error||'请求失败'}：${data.detail}`:(data.error||'请求失败'));return data;}
-async function productionRequest(path,{method='GET',body=null,csrf=false}={}){const headers={};if(body!==null)headers['Content-Type']='application/json';if(csrf)headers['X-CSRF-Token']=productionCsrfToken();const response=await fetch(path,{method,credentials:'include',cache:'no-store',headers,body:body===null?undefined:JSON.stringify(body)});const data=await response.json().catch(()=>({message:'服务返回格式异常'}));if(!response.ok){if(response.status===401)clearProductionCsrfToken();const failure=new Error(data.message||data.error||'请求失败');failure.code=data.code||'';failure.status=response.status;failure.requestId=data.request_id||response.headers.get('x-request-id')||'';throw failure;}return data;}
+async function productionRequest(path,{method='GET',body=null,csrf=false,clearOnUnauthorized=true}={}){const requestCsrf=productionCsrfToken();const headers={};if(body!==null)headers['Content-Type']='application/json';if(csrf)headers['X-CSRF-Token']=productionCsrfToken();const response=await fetch(path,{method,credentials:'include',cache:'no-store',headers,body:body===null?undefined:JSON.stringify(body)});const data=await response.json().catch(()=>({message:'服务返回格式异常'}));if(!response.ok){if(response.status===401&&clearOnUnauthorized&&productionCsrfToken()===requestCsrf)clearProductionCsrfToken();const failure=new Error(data.message||data.error||'请求失败');failure.code=data.code||'';failure.status=response.status;failure.requestId=data.request_id||response.headers.get('x-request-id')||'';throw failure;}return data;}
 function requestReference(exc){return exc&&exc.requestId?`（请求编号：${exc.requestId}）`:'';}
 function loginFailureMessage(exc){const reference=requestReference(exc);if(exc&&exc.code==='upstream_unavailable')return `登录服务连接暂时不可用，请稍后重试。${reference}`;if(exc&&['service_runtime_error','service_unexpected_error'].includes(exc.code))return `登录服务内部暂时不可用，请稍后重试。${reference}`;return `验证码验证失败：${exc.message}${reference}`;}
 let productionSessionRecovery=false,productionRecoveryAction='continue';
@@ -95,28 +95,39 @@ function setProductionProgress(progress){
   }
   $('#task-workspace').hidden=false;$('#task-status-title').textContent=failed?'旧任务未完成':`正在执行 ${stage}`;$('#resume-task').hidden=!failed||!canWrite;$('#resume-task').textContent='恢复失败阶段';document.querySelector('.progress-line i').style.width=`${Math.min(96,Math.max(12,number*10))}%`;document.querySelectorAll('.task-status li').forEach((item,index)=>{const boundary=Math.ceil(number/2);item.className=index<boundary?'done':index===boundary?'active':'';});$('#plan-output').innerHTML=`<p class="empty-plan">${failed?'这是一条已保存的旧任务，':'任务已安全保存到云端。'}当前阶段：${escapeHtml(stage)}。${failed?'可以恢复这条任务，或在上方输入新主题并提交，开始一条新的完整流程。':'关闭页面不会中断，完成后会发送邮件。'}</p>`;}
 async function pollProductionTask({untilIntent=false}={}){
-  if(productionPolling)return;
   const pollTaskId=currentTaskId;
+  if(pollTaskId&&productionPolling===pollTaskId)return;
   if(typeof pollTaskId!=='string'||!/^TASK-[a-f0-9]{12}$/.test(pollTaskId)){
     if(await restoreRecentProductionTask())return;
     throw new Error('当前页面没有有效的任务编号；已停止查询，请登录后恢复最近任务。');
   }
-  productionPolling=true;
+  productionPolling=pollTaskId;
   try{
     for(let count=0;count<180;count+=1){
       if(currentTaskId!==pollTaskId)return;
-      const response=await productionRequest(`/tasks/${encodeURIComponent(pollTaskId)}/progress`),progress=response.data||{};
+      const requestCsrf=productionCsrfToken();
+      let response;
+      try{
+        response=await productionRequest(`/tasks/${encodeURIComponent(pollTaskId)}/progress`,{clearOnUnauthorized:false});
+      }catch(exc){
+        if(currentTaskId!==pollTaskId)return;
+        const currentCsrf=productionCsrfToken();
+        if(currentCsrf&&currentCsrf!==requestCsrf&&
+            (exc?.status===401||['session_invalid','session_expired'].includes(exc?.code)))continue;
+        if(showExpiredProductionSession(exc,'poll'))return;
+        throw exc;
+      }
+      if(currentTaskId!==pollTaskId)return;
+      const progress=response.data||{};
       setProductionProgress(progress);const stageData=progress.stage_result?.data;
       if(untilIntent&&stageData?.normalized_topic){currentIntent=stageData;selectedDirection=null;title.textContent=currentIntent.normalized_topic;copy.textContent=currentIntent.need_clarification?currentIntent.clarification_question:(currentIntent.confirmation_text||currentIntent.scope_hint);const directions=Array.isArray(currentIntent.direction_options)?currentIntent.direction_options:[],directionBox=$('#direction-options');directionBox.hidden=!directions.length;directionBox.innerHTML=directions.map(item=>`<button type="button" class="direction-card" data-direction-id="${escapeHtml(item.direction_id)}"><b>${escapeHtml(item.title)}</b><span>${escapeHtml(item.focus)}</span></button>`).join('');$('#clarification-wrap').hidden=!currentIntent.need_clarification||directions.length>0;confirmButton.innerHTML=directions.length?'选择一个方向后继续 <span>→</span>':(currentIntent.need_clarification?'回答后开始完整调研 <span>→</span>':'确认并开始完整调研 <span>→</span>');result.hidden=false;result.scrollIntoView({behavior:'smooth',block:'center'});return;}
       if(progress.status==='completed'||progress.status==='partial'){location.href=`./delivery.html?task=${encodeURIComponent(pollTaskId)}`;return;}
       if(progress.status==='failed')throw new Error(`旧任务 ${pollTaskId} 停在 ${progress.current_stage||'未知'} 阶段；没有新主题提交，因此新流程尚未开始。可恢复旧任务，或在上方输入新主题并提交。`);
       await wait(5000);
     }
+    if(currentTaskId!==pollTaskId)return;
     throw new Error('任务仍在运行，请稍后刷新页面查看');
-  }catch(exc){
-    if(showExpiredProductionSession(exc,'poll'))return;
-    throw exc;
-  }finally{productionPolling=false;}
+  }finally{if(productionPolling===pollTaskId)productionPolling=false;}
 }
 async function restoreRecentProductionTask(){
   const response=await productionRequest('/tasks'),items=Array.isArray(response.data)?response.data:[];
