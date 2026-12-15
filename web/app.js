@@ -65,6 +65,7 @@ function showExpiredProductionSession(exc,action='continue'){
   const panel=$('#production-auth');
   panel.hidden=false;panel.classList.remove('verified');
   $('#code-row').hidden=true;$('#auth-code').value='';$('#auth-code').disabled=false;$('#request-code').disabled=false;
+  $('#verify-code').disabled=false;$('#verify-code').innerHTML='确认登录';
   $('#auth-status').textContent='登录校验需重新验证。任务或主题草稿已保留，请验证所属邮箱。验证后请手动继续或恢复任务。';
   error.textContent='';panel.scrollIntoView({behavior:'smooth',block:'center'});
   return true;
@@ -316,6 +317,7 @@ $('#verify-code').addEventListener('click',async event=>{
   }catch(exc){status.textContent=loginFailureMessage(exc);setBusy(button,false,'确认登录');return;}
   if(productionSessionRecovery){
     productionSessionRecovery=false;
+    setBusy(button,true,'已验证邮箱');
     status.textContent='邮箱已验证。请手动继续已保存的任务或主题草稿。';
     if(productionRecoveryAction==='retry')$('#resume-task').hidden=false;
     return;

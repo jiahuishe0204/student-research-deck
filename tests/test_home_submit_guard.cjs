@@ -287,6 +287,8 @@ test('restored failed task keeps verification visible after a successful progres
   await app.fire('#verify-code');
   await settled();
   assert.deepEqual(app.postRoutes(), ['/auth/otp/request', '/auth/otp/verify']);
+  assert.equal(app.get('#verify-code').disabled, true);
+  assert.equal(app.get('#verify-code').innerHTML, '已验证邮箱');
   assert.equal(app.get('#resume-task').hidden, false);
   assert.equal(app.state.get(taskKey), taskId);
   await app.fire('#resume-task');
