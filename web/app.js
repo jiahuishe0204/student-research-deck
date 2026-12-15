@@ -65,7 +65,7 @@ function showExpiredProductionSession(exc,action='continue'){
   const panel=$('#production-auth');
   panel.hidden=false;panel.classList.remove('verified');
   $('#code-row').hidden=true;$('#auth-code').value='';$('#auth-code').disabled=false;$('#request-code').disabled=false;
-  $('#auth-status').textContent='登录会话已失效。任务或主题草稿已保留，请验证所属邮箱。验证后请手动继续或恢复任务。';
+  $('#auth-status').textContent='登录校验需重新验证。任务或主题草稿已保留，请验证所属邮箱。验证后请手动继续或恢复任务。';
   error.textContent='';panel.scrollIntoView({behavior:'smooth',block:'center'});
   return true;
 }
@@ -83,7 +83,16 @@ function showProductionTaskFailure(exc,button){
   error.textContent=exc.message;
 }
 const wait=milliseconds=>new Promise(resolve=>setTimeout(resolve,milliseconds));
-function setProductionProgress(progress){const stage=String(progress.current_stage||'P1'),number=Number(stage.slice(1))||1,failed=progress.status==='failed';$('#production-auth').hidden=true;$('#task-workspace').hidden=false;$('#task-status-title').textContent=failed?'旧任务未完成':`正在执行 ${stage}`;$('#resume-task').hidden=!failed;$('#resume-task').textContent='恢复失败阶段';document.querySelector('.progress-line i').style.width=`${Math.min(96,Math.max(12,number*10))}%`;document.querySelectorAll('.task-status li').forEach((item,index)=>{const boundary=Math.ceil(number/2);item.className=index<boundary?'done':index===boundary?'active':'';});$('#plan-output').innerHTML=`<p class="empty-plan">${failed?'这是一条已保存的旧任务，':'任务已安全保存到云端。'}当前阶段：${escapeHtml(stage)}。${failed?'可以恢复这条任务，或在上方输入新主题并提交，开始一条新的完整流程。':'关闭页面不会中断，完成后会发送邮件。'}</p>`;}
+function setProductionProgress(progress){
+  const stage=String(progress.current_stage||'P1'),number=Number(stage.slice(1))||1,failed=progress.status==='failed';
+  const canWrite=Boolean(productionCsrfToken());
+  $('#production-auth').hidden=canWrite;
+  if(!canWrite){
+    productionSessionRecovery=true;productionRecoveryAction=failed?'retry':'continue';
+    $('#production-auth').classList.remove('verified');
+    $('#auth-status').textContent='已读取保存的任务进度。登录校验需重新验证，请验证任务所属邮箱，之后手动继续或恢复。';
+  }
+  $('#task-workspace').hidden=false;$('#task-status-title').textContent=failed?'旧任务未完成':`正在执行 ${stage}`;$('#resume-task').hidden=!failed||!canWrite;$('#resume-task').textContent='恢复失败阶段';document.querySelector('.progress-line i').style.width=`${Math.min(96,Math.max(12,number*10))}%`;document.querySelectorAll('.task-status li').forEach((item,index)=>{const boundary=Math.ceil(number/2);item.className=index<boundary?'done':index===boundary?'active':'';});$('#plan-output').innerHTML=`<p class="empty-plan">${failed?'这是一条已保存的旧任务，':'任务已安全保存到云端。'}当前阶段：${escapeHtml(stage)}。${failed?'可以恢复这条任务，或在上方输入新主题并提交，开始一条新的完整流程。':'关闭页面不会中断，完成后会发送邮件。'}</p>`;}
 async function pollProductionTask({untilIntent=false}={}){
   if(productionPolling)return;
   const pollTaskId=currentTaskId;

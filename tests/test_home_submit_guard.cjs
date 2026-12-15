@@ -240,7 +240,7 @@ test('expired retry reveals email verification and preserves the saved task with
   await app.fire('#resume-task');
   assert.equal(app.get('#production-auth').hidden, false);
   assert.equal(app.get('#production-auth').classList.values.has('verified'), false);
-  assert.match(app.get('#auth-status').textContent, /登录会话已失效/);
+  assert.match(app.get('#auth-status').textContent, /登录校验需重新验证/);
   assert.equal(app.state.get(taskKey), taskId);
   assert.equal(app.state.has('research_csrf_token'), false);
   assert.equal(app.get('#resume-task').hidden, true);
@@ -262,8 +262,33 @@ test('task creation 401 preserves the draft and does not claim the login is vali
   await app.submitEvent();
   await app.fire('#confirm');
   assert.equal(app.get('#production-auth').hidden, false);
-  assert.match(app.get('#auth-status').textContent, /登录会话已失效/);
+  assert.match(app.get('#auth-status').textContent, /登录校验需重新验证/);
   assert.doesNotMatch(app.get('#auth-status').textContent, /登录仍有效/);
   assert.equal(app.state.get(topicKey), '新调研主题');
   assert.deepEqual(app.postRoutes(), ['/api/intent', '/tasks']);
+});
+
+test('restored failed task keeps verification visible after a successful progress read without CSRF', async () => {
+  const app = home({
+    storage: {[taskKey]: taskId}, health: () => reply(gateway),
+    intercept: route => route.endsWith('/progress') ? reply({data: {status: 'failed', current_stage: 'P3'}}) : null,
+  });
+  await settled();
+  await settled();
+  assert.equal(app.get('#production-auth').hidden, false);
+  assert.equal(app.get('#production-auth').classList.values.has('verified'), false);
+  assert.match(app.get('#auth-status').textContent, /登录校验需重新验证/);
+  assert.match(app.get('#task-status-title').textContent, /旧任务未完成/);
+  assert.equal(app.state.get(taskKey), taskId);
+  assert.deepEqual(app.postRoutes(), []);
+  app.get('#auth-email').value = 'reader@example.test';
+  await app.fire('#request-code');
+  app.get('#auth-code').value = '123456';
+  await app.fire('#verify-code');
+  await settled();
+  assert.deepEqual(app.postRoutes(), ['/auth/otp/request', '/auth/otp/verify']);
+  assert.equal(app.get('#resume-task').hidden, false);
+  assert.equal(app.state.get(taskKey), taskId);
+  await app.fire('#resume-task');
+  assert.deepEqual(app.postRoutes(), ['/auth/otp/request', '/auth/otp/verify', '/tasks/' + taskId + '/retry']);
 });
