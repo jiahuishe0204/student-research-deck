@@ -425,7 +425,8 @@ function showDeliveryError(taskId, heading, message, showProgressLink = false) {
   if (message) panel.querySelector('p').textContent = message;
   const link = byId('task-progress-link');
   link.hidden = !taskId || !showProgressLink;
-  link.onclick = link.hidden ? null : () => sessionStorage.setItem('research-delivery.production-task.v1', taskId);
+  link.onclick = null;
+  if (!link.hidden) link.href = './index.html?task=' + encodeURIComponent(taskId) + '#start';
   byId('loading-state').hidden = true;
   panel.hidden = false;
   document.querySelector('.delivery-app').setAttribute('aria-busy', 'false');

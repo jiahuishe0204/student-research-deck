@@ -56,9 +56,17 @@ function home({url = remote, health, storage = {}, intercept = () => null} = {})
     addEventListener(type, listener) { if(type === 'message') authChannelListener = listener; }
     postMessage() {}
   }
-  const context = vm.createContext({
+  let context;
+  const history = {
+    calls: [],
+    replaceState(_state, _title, next) {
+      this.calls.push(next);
+      context.location = new URL(next, context.location.href);
+    },
+  };
+  context = vm.createContext({
     document: {querySelector: get, querySelectorAll: () => [], addEventListener() {}},
-    location: new URL(url), sessionStorage, AbortController, console, BroadcastChannel: MockBroadcastChannel,
+    location: new URL(url), URL, history, sessionStorage, AbortController, console, BroadcastChannel: MockBroadcastChannel,
     setTimeout(fn, delay) { timers.set(delay, fn); return delay; },
     clearTimeout: delay => timers.delete(delay),
     fetch: async (route, options = {}) => {
@@ -85,7 +93,7 @@ function home({url = remote, health, storage = {}, intercept = () => null} = {})
     if (type === 'submit') assert.equal(prevented, true);
   }
   return {
-    get, submit, context, state, requests, timers, fire,
+    get, submit, context, state, requests, timers, history, fire,
     broadcastVerified: () => authChannelListener({data: {type: 'verified', csrf_token: 'other-tab-csrf'}}),
     postRoutes: () => requests.filter(item => item.method === 'POST').map(item => item.route),
     // Model native activation: a disabled submit button blocks both click and implicit Enter.
@@ -485,4 +493,85 @@ test('an old poll cannot clear the polling guard for a newer task', async () => 
   await settled();
   assert.equal(vm.runInContext('productionPolling', app.context), false);
   assert.deepEqual(app.postRoutes(), []);
+});
+
+test('explicit owned task route takes precedence while preserving the unsubmitted draft', async () => {
+  const app = home({
+    url: remote + '/index.html?task=' + taskId + '#start', storage: {...saved, research_csrf_token: 'valid'}, health: () => reply(gateway),
+    intercept: route => route.endsWith('/progress')
+      ? reply({data: {task_id: taskId, status: 'failed', current_stage: 'P3'}}) : null,
+  });
+  await settled();
+  assert.equal(app.state.get(taskKey), taskId);
+  assert.equal(app.state.get(topicKey), '已有主题');
+  assert.equal(app.get('#task').value, '已有主题');
+  assert.equal(app.get('#resume-task').hidden, false);
+  assert.match(app.get('#task-status-title').textContent, /旧任务未完成/);
+  assert.deepEqual(app.postRoutes(), []);
+  assert.equal(app.requests.filter(item => item.route.endsWith('/progress')).length, 1);
+});
+
+test('explicit new-topic submission clears only the selected task query and preserves draft flow', async () => {
+  const app = home({
+    url: remote + '/index.html?task=' + taskId + '&view=history#start', storage: {...saved, research_csrf_token: 'valid'}, health: () => reply(gateway),
+    intercept: route => route.endsWith('/progress')
+      ? reply({data: {task_id: taskId, status: 'failed', current_stage: 'P3'}}) : null,
+  });
+  await settled();
+  app.get('#task').value = '用户明确提交的新主题';
+  await app.submitEvent();
+  await settled();
+  assert.deepEqual(app.history.calls, ['/index.html?view=history#start']);
+  assert.equal(vm.runInContext('location.href', app.context), remote + '/index.html?view=history#start');
+  assert.equal(app.state.get(topicKey), '用户明确提交的新主题');
+  assert.equal(app.state.has(taskKey), false);
+  assert.deepEqual(app.postRoutes(), ['/api/intent']);
+});
+
+test('invalid, foreign and mismatched route IDs never replace saved task or start draft intent', async () => {
+  for (const selected of ['../invalid', 'TASK-111111111111', 'TASK-222222222222']) {
+    const app = home({
+      url: remote + '/index.html?task=' + encodeURIComponent(selected), storage: saved, health: () => reply(gateway),
+      intercept: route => {
+        if (!route.endsWith('/progress')) return null;
+        return selected === 'TASK-111111111111'
+          ? reply({code: 'task_not_found', message: '不存在'}, 404)
+          : reply({data: {task_id: taskId, status: 'completed'}});
+      },
+    });
+    await settled();
+    assert.equal(app.state.get(taskKey), taskId);
+    assert.equal(app.state.get(topicKey), '已有主题');
+    assert.deepEqual(app.postRoutes(), []);
+    assert.equal(vm.runInContext('location.href', app.context), remote + '/index.html?task=' + encodeURIComponent(selected));
+    assert.equal(app.requests.filter(item => item.route.endsWith('/progress')).length, selected.startsWith('TASK-') ? 1 : 0);
+  }
+});
+
+test('selected task requiring login keeps draft and resumes only its authenticated GET', async () => {
+  let reads = 0;
+  const app = home({
+    url: remote + '/index.html?task=' + taskId + '#start',
+    storage: {[topicKey]: '已有主题', [tierKey]: 'deep'}, health: () => reply(gateway),
+    intercept: route => {
+      if (!route.endsWith('/progress')) return null;
+      if (++reads === 1) return reply({code: 'session_invalid', message: '需要验证'}, 401);
+      return reply({data: {task_id: taskId, status: 'failed', current_stage: 'P3'}});
+    },
+  });
+  await settled();
+  assert.equal(app.state.has(taskKey), false);
+  assert.equal(app.get('#production-auth').hidden, false);
+  app.get('#auth-email').value = 'reader@example.test';
+  await app.fire('#request-code');
+  app.get('#auth-code').value = '123456';
+  await app.fire('#verify-code');
+  await settled();
+  assert.equal(reads, 2);
+  assert.equal(app.state.get(taskKey), taskId);
+  assert.equal(app.state.get(topicKey), '已有主题');
+  assert.equal(app.get('#resume-task').hidden, false);
+  assert.deepEqual(app.postRoutes(), ['/auth/otp/request', '/auth/otp/verify']);
+  await app.fire('#resume-task');
+  assert.deepEqual(app.postRoutes(), ['/auth/otp/request', '/auth/otp/verify', '/tasks/' + taskId + '/retry']);
 });

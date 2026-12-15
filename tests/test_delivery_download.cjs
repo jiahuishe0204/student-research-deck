@@ -156,8 +156,9 @@ test('a rejected delivery GET shows failed P9 progress for the same task without
   await reader.load();
   assert.match(reader.getNode('load-error h2').textContent, /P9 阶段中断/);
   assert.equal(reader.getNode('task-progress-link').hidden, false);
-  reader.getNode('task-progress-link').onclick();
-  assert.equal(reader.values.get('research-delivery.production-task.v1'), reader.taskId);
+  assert.equal(reader.getNode('task-progress-link').href, './index.html?task=' + reader.taskId + '#start');
+  assert.equal(reader.getNode('task-progress-link').onclick, null);
+  assert.equal(reader.values.has('research-delivery.production-task.v1'), false);
   assert.equal(reader.values.get('research_csrf_token'), 'valid-session');
   assert.deepEqual(reader.requests.map(([url]) => url), [
     '/tasks/' + reader.taskId + '/delivery',
