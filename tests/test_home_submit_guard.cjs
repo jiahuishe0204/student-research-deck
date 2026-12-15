@@ -24,14 +24,14 @@ function element() {
   const listeners = new Map();
   return {
     listeners, value: '', disabled: false, hidden: true, dataset: {}, style: {},
-    classList: {add() {}, toggle() {}},
+    classList: {values: new Set(), add(name) {this.values.add(name);}, remove(name) {this.values.delete(name);}, toggle() {}},
     addEventListener(type, listener) { listeners.set(type, listener); },
     setAttribute() {}, focus() {}, scrollIntoView() {}, replaceChildren() {},
     checkValidity() { return true; },
   };
 }
 
-function home({url = remote, health, storage = {}} = {}) {
+function home({url = remote, health, storage = {}, intercept = () => null} = {}) {
   const elements = new Map();
   const get = selector => {
     if (!elements.has(selector)) elements.set(selector, element());
@@ -59,6 +59,8 @@ function home({url = remote, health, storage = {}} = {}) {
     fetch: async (route, options = {}) => {
       const method = options.method || 'GET';
       requests.push({method, route, options});
+      const override = intercept(route, options);
+      if (override) return override;
       if (route === '/api/health') return health(options);
       if (route === '/auth/otp/request') return reply({challenge_id: 'challenge'});
       if (route === '/auth/otp/verify') return reply({csrf_token: 'mock-csrf'});
@@ -225,4 +227,43 @@ test('GitHub Pages preview never attempts network submission', async () => {
   assert.deepEqual(app.requests, []);
   assert.equal(app.submit.disabled, true);
   assert.equal(app.get('#service-status').textContent, '预览');
+});
+
+test('expired retry reveals email verification and preserves the saved task without mutations after login', async () => {
+  const app = home({
+    storage: {[taskKey]: taskId, research_csrf_token: 'old'},
+    health: () => reply(gateway),
+    intercept: route => route.endsWith('/retry') ? reply({code: 'session_invalid', message: '登录会话已失效'}, 401) : null,
+  });
+  await settled();
+  app.get('#production-auth').classList.add('verified');
+  await app.fire('#resume-task');
+  assert.equal(app.get('#production-auth').hidden, false);
+  assert.equal(app.get('#production-auth').classList.values.has('verified'), false);
+  assert.match(app.get('#auth-status').textContent, /登录会话已失效/);
+  assert.equal(app.state.get(taskKey), taskId);
+  assert.equal(app.state.has('research_csrf_token'), false);
+  assert.equal(app.get('#resume-task').hidden, true);
+  app.get('#auth-email').value = 'reader@example.test';
+  await app.fire('#request-code');
+  app.get('#auth-code').value = '123456';
+  await app.fire('#verify-code');
+  assert.deepEqual(app.postRoutes(), ['/tasks/' + taskId + '/retry', '/auth/otp/request', '/auth/otp/verify']);
+  assert.equal(app.get('#resume-task').hidden, false);
+  assert.equal(app.state.get(taskKey), taskId);
+});
+
+test('task creation 401 preserves the draft and does not claim the login is valid', async () => {
+  const app = home({
+    storage: {research_csrf_token: 'old'}, health: () => reply(gateway),
+    intercept: route => route === '/tasks' ? reply({code: 'session_invalid', message: '登录会话已失效'}, 401) : null,
+  });
+  await settled();
+  await app.submitEvent();
+  await app.fire('#confirm');
+  assert.equal(app.get('#production-auth').hidden, false);
+  assert.match(app.get('#auth-status').textContent, /登录会话已失效/);
+  assert.doesNotMatch(app.get('#auth-status').textContent, /登录仍有效/);
+  assert.equal(app.state.get(topicKey), '新调研主题');
+  assert.deepEqual(app.postRoutes(), ['/api/intent', '/tasks']);
 });

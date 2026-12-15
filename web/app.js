@@ -57,7 +57,20 @@ async function request(path,payload){if(runtimeMode!=='local')throw new Error('�
 async function productionRequest(path,{method='GET',body=null,csrf=false}={}){const headers={};if(body!==null)headers['Content-Type']='application/json';if(csrf)headers['X-CSRF-Token']=productionCsrfToken();const response=await fetch(path,{method,credentials:'include',cache:'no-store',headers,body:body===null?undefined:JSON.stringify(body)});const data=await response.json().catch(()=>({message:'服务返回格式异常'}));if(!response.ok){if(response.status===401)clearProductionCsrfToken();const failure=new Error(data.message||data.error||'请求失败');failure.code=data.code||'';failure.status=response.status;failure.requestId=data.request_id||response.headers.get('x-request-id')||'';throw failure;}return data;}
 function requestReference(exc){return exc&&exc.requestId?`（请求编号：${exc.requestId}）`:'';}
 function loginFailureMessage(exc){const reference=requestReference(exc);if(exc&&exc.code==='upstream_unavailable')return `登录服务连接暂时不可用，请稍后重试。${reference}`;if(exc&&['service_runtime_error','service_unexpected_error'].includes(exc.code))return `登录服务内部暂时不可用，请稍后重试。${reference}`;return `验证码验证失败：${exc.message}${reference}`;}
+let productionSessionRecovery=false,productionRecoveryAction='continue';
+function showExpiredProductionSession(exc,action='continue'){
+  if(exc?.status!==401&&!['session_invalid','session_expired'].includes(exc?.code))return false;
+  productionSessionRecovery=true;productionRecoveryAction=action;clearProductionCsrfToken();productionChallengeId='';
+  $('#resume-task').hidden=true;
+  const panel=$('#production-auth');
+  panel.hidden=false;panel.classList.remove('verified');
+  $('#code-row').hidden=true;$('#auth-code').value='';$('#auth-code').disabled=false;$('#request-code').disabled=false;
+  $('#auth-status').textContent='登录会话已失效。任务或主题草稿已保留，请验证所属邮箱。验证后请手动继续或恢复任务。';
+  error.textContent='';panel.scrollIntoView({behavior:'smooth',block:'center'});
+  return true;
+}
 function showProductionTaskFailure(exc,button){
+  if(showExpiredProductionSession(exc))return;
   const status=$('#auth-status');
   if(exc.code==='free_entitlement_unavailable'){
     status.textContent='邮箱已验证，登录正常。此账号当前没有可用的免费任务资格；本次未创建新任务，也未启动后续调研。请查看账号已有交付；若旧交付不符合已确认的质量要求，请联系支持申请质量补跑。重复点击或重新验证邮箱不会恢复资格。';
@@ -292,6 +305,12 @@ $('#verify-code').addEventListener('click',async event=>{
     sessionStorage.setItem(csrfKey,response.csrf_token);saveProductionCsrfToken(response.csrf_token);productionChallengeId='';$('#auth-code').value='';$('#auth-code').disabled=true;
     $('#production-auth').classList.add('verified');status.textContent='邮箱验证成功。正在根据你的主题建立研究方向…';
   }catch(exc){status.textContent=loginFailureMessage(exc);setBusy(button,false,'确认登录');return;}
+  if(productionSessionRecovery){
+    productionSessionRecovery=false;
+    status.textContent='邮箱已验证。请手动继续已保存的任务或主题草稿。';
+    if(productionRecoveryAction==='retry')$('#resume-task').hidden=false;
+    return;
+  }
   try{if(productionConfirmedClarification!==null)await startProductionTask();else if(currentTopic&&!currentIntentTicket)await loadProductionIntent();else if(currentTaskId)pollProductionTask().catch(exc=>{error.textContent=exc.message;});}
   catch(exc){if(currentTopic&&!currentIntentTicket&&productionConfirmedClarification===null)status.textContent=`邮箱已验证，但主题理解暂时失败：${exc.message}。主题已保留，点击此处可重试。`;else showProductionTaskFailure(exc,button);}
   finally{if(!button.dataset.terminalError)setBusy(button,false,currentTopic&&!currentIntentTicket?'重试理解主题':'重试保存任务');}
@@ -327,7 +346,7 @@ form.addEventListener('submit',async event=>{
     $('#clarification-wrap').hidden=!currentIntent.need_clarification||directions.length>0;$('#clarification').value='';
     confirmButton.innerHTML=directions.length?'选择一个方向后继续 <span>→</span>':(currentIntent.need_clarification?'回答后继续 <span>→</span>':'确认研究方向 <span>→</span>');
     result.hidden=false;result.scrollIntoView({behavior:'smooth',block:'center'});
-  }catch(exc){error.textContent=exc.message;}
+  }catch(exc){if(!showExpiredProductionSession(exc))error.textContent=exc.message;}
   finally{setBusy(submitButton,false,'让系统先理解题目 <span>→</span>');}
 });
 
@@ -491,7 +510,7 @@ function renderVerification(verification,finalDelivery,meta){
 function canRetryFinalAssembly(){return Boolean(currentTaskId&&currentReport&&currentPpt&&currentSources.length&&currentEvidenceGroups.some(group=>(group.evidence_records||[]).length));}
 
 $('#cancel-task').addEventListener('click',async()=>{if(runtimeMode!=='local'||!currentTaskId)return;await request(`/api/tasks/${currentTaskId}/cancel`,{});taskPaused=true;$('#cancel-task').hidden=true;$('#resume-task').hidden=false;$('#task-status-title').textContent='任务已暂停，已有结果已保存';});
-$('#resume-task').addEventListener('click',async()=>{if(!currentTaskId)return;if(runtimeMode==='production'){const button=$('#resume-task');setBusy(button,true,'正在恢复…');try{await productionRequest(`/tasks/${encodeURIComponent(currentTaskId)}/retry`,{method:'POST',csrf:true});error.textContent='';button.hidden=true;pollProductionTask().catch(exc=>{error.textContent=exc.message;});}catch(exc){error.textContent=exc.message;}finally{setBusy(button,false,'恢复失败阶段');}return;}if(runtimeMode!=='local')return;await request(`/api/tasks/${currentTaskId}/resume`,{});taskPaused=false;$('#resume-task').hidden=true;$('#cancel-task').hidden=false;$('#task-status-title').textContent='任务已恢复，可以从当前阶段继续';});
+$('#resume-task').addEventListener('click',async()=>{if(!currentTaskId)return;if(runtimeMode==='production'){const button=$('#resume-task');setBusy(button,true,'正在恢复…');try{await productionRequest(`/tasks/${encodeURIComponent(currentTaskId)}/retry`,{method:'POST',csrf:true});error.textContent='';button.hidden=true;pollProductionTask().catch(exc=>{error.textContent=exc.message;});}catch(exc){if(!showExpiredProductionSession(exc,'retry'))error.textContent=exc.message;}finally{setBusy(button,false,'恢复失败阶段');}return;}if(runtimeMode!=='local')return;await request(`/api/tasks/${currentTaskId}/resume`,{});taskPaused=false;$('#resume-task').hidden=true;$('#cancel-task').hidden=false;$('#task-status-title').textContent='任务已恢复，可以从当前阶段继续';});
 $('#forget-task').addEventListener('click',()=>{clearTaskSession();location.reload();});
 
 function restoreArtifacts(saved){
@@ -534,6 +553,13 @@ productionAuthChannel?.addEventListener('message',event=>{
   if(typeof token!=='string'||!token)return;
   sessionStorage.setItem(csrfKey,token);
   if(runtimeMode!=='production')return;
+  if(productionSessionRecovery){
+    productionSessionRecovery=false;
+    $('#production-auth').hidden=false;$('#production-auth').classList.add('verified');
+    $('#auth-status').textContent='邮箱已验证。请手动继续已保存的任务或主题草稿。';
+    if(productionRecoveryAction==='retry')$('#resume-task').hidden=false;
+    return;
+  }
   const draft=sessionStorage.getItem(pendingTopicKey)||'';
   if(draft){currentTopic=draft;currentTier=sessionStorage.getItem(pendingTierKey)||'fast';task.value=draft;loadProductionIntent().catch(exc=>{error.textContent=`邮箱已验证，主题仍已保留，但研究方向暂未生成：${exc.message}。点击“让系统先理解题目”重试。`;});}
   else if(currentTaskId)pollProductionTask().catch(exc=>{error.textContent=exc.message;});
