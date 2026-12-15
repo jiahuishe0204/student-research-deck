@@ -41,7 +41,10 @@ class ProductionHomeAdapterTests(unittest.TestCase):
         self.assertIn("currentIntentTicket=null", self.script)
         self.assertIn("productionRequest('/tasks'", self.script)
         self.assertIn("/continue`,{method:'POST',csrf:true", self.script)
-        self.assertIn("/progress`)", self.script)
+        self.assertRegex(
+            self.script,
+            r"productionRequest\(`/tasks/\$\{encodeURIComponent\(pollTaskId\)\}/progress`,\{clearOnUnauthorized:false\}\)",
+        )
         self.assertIn("delivery.html?task=", self.script)
 
     def test_local_demo_flow_remains_available(self):
