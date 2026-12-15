@@ -419,15 +419,13 @@ function showDeliveryLogin(sessionExpired = false) {
   document.querySelector('.delivery-app').setAttribute('aria-busy', 'false');
 }
 
-function showDeliveryError(taskId, heading, message, showProgressLink = true) {
+function showDeliveryError(taskId, heading, message, showProgressLink = false) {
   const panel = byId('load-error');
   if (heading) panel.querySelector('h2').textContent = heading;
   if (message) panel.querySelector('p').textContent = message;
   const link = byId('task-progress-link');
   link.hidden = !taskId || !showProgressLink;
-  if (!link.hidden) {
-    link.onclick = () => sessionStorage.setItem('research-delivery.production-task.v1', taskId);
-  }
+  link.onclick = link.hidden ? null : () => sessionStorage.setItem('research-delivery.production-task.v1', taskId);
   byId('loading-state').hidden = true;
   panel.hidden = false;
   document.querySelector('.delivery-app').setAttribute('aria-busy', 'false');
@@ -437,16 +435,16 @@ function showTaskProgress(taskId, progress) {
   document.querySelector('.header-action').textContent = '已验证邮箱';
   const stage = progress.current_stage || '未知阶段';
   if (progress.status === 'failed') {
-    showDeliveryError(taskId, `任务在 ${stage} 阶段中断`, '请返回任务进度查看详情或恢复失败阶段。');
+    showDeliveryError(taskId, `任务在 ${stage} 阶段中断`, '请返回任务进度查看详情或恢复失败阶段。', true);
   } else if (progress.status === 'completed' || progress.status === 'partial') {
     const status = progress.status === 'partial' ? '任务已部分交付' : '任务已完成';
-    showDeliveryError(taskId, `${status}，暂时无法读取交付内容`, '请稍后重新载入这条任务的交付内容。');
+    showDeliveryError(taskId, `${status}，暂时无法读取交付内容`, '请稍后重新载入这条任务的交付内容。', true);
   } else if (progress.status === 'cancelled') {
-    showDeliveryError(taskId, `任务已取消（${stage}）`, '请返回任务进度查看已保存的结果。');
+    showDeliveryError(taskId, `任务已取消（${stage}）`, '请返回任务进度查看已保存的结果。', true);
   } else if (progress.status === 'expired') {
     showDeliveryError(taskId, '交付已过期', '这条任务的交付文件已超过保存期限。', false);
   } else {
-    showDeliveryError(taskId, `任务尚未完成（${stage}）`, '请返回任务进度查看最新状态。任务完成后，此链接可用于查看交付内容。');
+    showDeliveryError(taskId, `任务尚未完成（${stage}）`, '请返回任务进度查看最新状态。任务完成后，此链接可用于查看交付内容。', true);
   }
 }
 
@@ -493,7 +491,7 @@ async function loadDelivery(justVerified = false) {
           } else if (progress.notFound) {
             showDeliveryError(taskId, '无法访问此任务', '未找到此任务，或当前账户无权访问。', false);
           } else {
-            showDeliveryError(taskId, '暂时无法读取交付内容', '暂时无法确认任务进度。你可以重新载入，或返回查看这条任务。');
+            showDeliveryError(taskId, '暂时无法读取交付内容', '暂时无法确认任务进度，请稍后重新载入。');
           }
           return;
         }
@@ -530,7 +528,7 @@ async function loadDelivery(justVerified = false) {
     byId('loading-state').hidden = true; byId('delivery-body').hidden = false; document.querySelector('.delivery-app').setAttribute('aria-busy', 'false'); showView('report');
   } catch {
     if (taskId) {
-      showDeliveryError(taskId, '暂时无法读取交付内容', '请稍后重新载入这条任务的交付内容。', validTaskId);
+      showDeliveryError(taskId, '暂时无法读取交付内容', '请稍后重新载入这条任务的交付内容。', false);
     } else {
       showDeliveryError('');
     }

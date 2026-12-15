@@ -184,6 +184,9 @@ test('an unavailable progress reply keeps the session, while authorization failu
   await offline.load();
   assert.match(offline.getNode('load-error p').textContent, /暂时无法确认任务进度/);
   assert.equal(offline.values.get('research_csrf_token'), 'valid-session');
+  assert.equal(offline.getNode('task-progress-link').hidden, true);
+  assert.equal(offline.getNode('task-progress-link').onclick, null);
+  assert.equal(offline.values.has('research-delivery.production-task.v1'), false);
   const expired = setupDeliveryReader(() => response({}, 401), 'expired-session');
   await expired.load();
   assert.equal(expired.getNode('delivery-login').hidden, false);
@@ -208,4 +211,21 @@ test('sample and invalid task links keep the prototype brand destination', async
     assert.equal(reader.getNode('header .brand').href, './prototype.html#sample');
     assert.equal(reader.values.has('research-delivery.production-task.v1'), false);
   }
+});
+
+test('only an authenticated progress response exposes a task return link', async () => {
+  let authorized = true;
+  const reader = setupDeliveryReader(url => {
+    if (authorized && url.endsWith('/progress')) return response({ data: { status: 'failed', current_stage: 'P9' } });
+    return response({}, 503);
+  }, 'valid-session');
+  await reader.load();
+  assert.equal(reader.getNode('task-progress-link').hidden, false);
+  assert.equal(reader.values.has('research-delivery.production-task.v1'), false);
+  authorized = false;
+  await reader.load();
+  const link = reader.getNode('task-progress-link');
+  assert.equal(link.hidden, true);
+  assert.equal(link.onclick, null);
+  assert.equal(reader.values.has('research-delivery.production-task.v1'), false);
 });
