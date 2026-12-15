@@ -150,6 +150,11 @@ test('a stalled health response body has a finite wait and preserves session', a
   assert.equal(delay, 12000);
   timeout();
   await settled();
+  assert.equal(app.timers.size, 1);
+  const [secondDelay, secondTimeout] = [...app.timers][0];
+  assert.equal(secondDelay, 12000);
+  secondTimeout();
+  await settled();
   await app.submitEvent();
   assert.deepEqual(app.postRoutes(), []);
   assert.deepEqual(Object.fromEntries(app.state), saved);
@@ -159,8 +164,9 @@ test('a stalled health response body has a finite wait and preserves session', a
 });
 
 test('pending and blocked modes refuse stale recovery controls', async () => {
-  let finishHealth;
-  const app = home({storage: saved, health: () => new Promise(resolve => { finishHealth = resolve; })});
+  let finishHealth, attempts = 0;
+  const app = home({storage: saved, health: () => ++attempts === 1
+    ? new Promise(resolve => { finishHealth = resolve; }) : reply({}, 503)});
   vm.runInContext("currentTaskId = 'TASK-abcdef123456'", app.context);
   await app.fire('#cancel-task');
   await app.fire('#resume-task');
@@ -168,7 +174,7 @@ test('pending and blocked modes refuse stale recovery controls', async () => {
   await settled();
   await app.fire('#cancel-task');
   await app.fire('#resume-task');
-  assert.deepEqual(app.requests.map(item => item.route), ['/api/health']);
+  assert.deepEqual(app.requests.map(item => item.route), ['/api/health', '/api/health']);
   assert.deepEqual(Object.fromEntries(app.state), saved);
 });
 
@@ -371,4 +377,38 @@ test('explicit new topic replaces poll recovery before email verification', asyn
   assert.equal(app.requests.filter(item => item.route === '/tasks').length, 0);
   assert.equal(app.requests.filter(item => item.route.endsWith('/retry')).length, 0);
   assert.equal(app.requests.filter(item => item.route.endsWith('/progress')).length, 1);
+});
+
+test('transient health failure retries once and restores saved progress only once', async () => {
+  let healthAttempts = 0;
+  const app = home({
+    storage: {[taskKey]: taskId, research_csrf_token: 'valid'},
+    health: () => {
+      if (++healthAttempts === 1) throw new TypeError('temporary network failure');
+      return reply(gateway);
+    },
+    intercept: route => route.endsWith('/progress') ? reply({data: {status: 'failed', current_stage: 'P3'}}) : null,
+  });
+  await settled();
+  await settled();
+  assert.equal(healthAttempts, 2);
+  assert.equal(app.submit.disabled, false);
+  assert.equal(app.state.get(taskKey), taskId);
+  assert.equal(app.requests.filter(item => item.route.endsWith('/progress')).length, 1);
+  assert.deepEqual(app.postRoutes(), []);
+});
+
+test('two failed health attempts leave saved state intact and stop', async () => {
+  let attempts = 0;
+  const app = home({storage: saved, health: () => {
+    attempts += 1;
+    return reply({}, 503);
+  }});
+  await settled();
+  await settled();
+  assert.equal(attempts, 2);
+  assert.equal(app.submit.disabled, true);
+  assert.deepEqual(Object.fromEntries(app.state), saved);
+  assert.deepEqual(app.requests.map(item => item.route), ['/api/health', '/api/health']);
+  assert.match(app.get('#error').textContent, /刷新/);
 });

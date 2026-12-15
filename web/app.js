@@ -583,7 +583,8 @@ async function bootstrap(){
     error.textContent=location.protocol==='file:'?'这是文件预览，无法连接调研接口。':'当前页面为预览，请前往正式工作台提交调研。';
     return;
   }
-  const health=await readHealth();
+  let health=await readHealth();
+  if(health===null)health=await readHealth();
   const loopback=['localhost','127.0.0.1','[::1]'].includes(location.hostname);
   if(health?.runtime==='edgeone-gateway'&&health.ok===true){
     runtimeMode='production';
