@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from workflow_service import WorkflowService
+from workflow_validation import P9_STORYLINE_OMITTED, validate_final
 from model_usage import ModelBudgetExceeded
 from preauth_budget import DailyBudgetExceeded
 
@@ -996,7 +997,7 @@ class WorkflowServiceTests(unittest.TestCase):
         self.assertIn("经核验的适用条件", supplemental["speaker_notes"])
         self.assertEqual(supplemental["evidence_ids"], ["EV-1"])
 
-    def test_final_assembly_moves_overflowing_note_revision_without_deleting_original_notes(self):
+    def test_final_assembly_moves_overflowing_note_revision_and_removes_original_claim(self):
         service = WorkflowService("secret", FakeRouter(), "system", {})
         original = "原始临床数据描述。"
         claim = {"claim_id": "CL-1", "location_type": "ppt_speaker_note", "section_or_page_id": "SL-01",
@@ -1012,9 +1013,17 @@ class WorkflowServiceTests(unittest.TestCase):
             "figure_refs": [], "source_citations": [],
         }]}
         output, _ = service.assemble_final_deterministic(verification, report, ppt, [claim], ["SRC-1"], ["EV-1"], "1")
-        self.assertEqual(output["final_ppt"]["pages"][0]["speaker_notes"], notes)
+        self.assertEqual(output["final_ppt"]["pages"][0]["speaker_notes"], "背景。" * 255)
         self.assertEqual(len(output["final_ppt"]["pages"]), 2)
         self.assertEqual(output["final_ppt"]["pages"][1]["speaker_notes"], revision)
+        self.assertEqual(ppt["pages"][0]["speaker_notes"], notes)
+
+        for ambiguous_notes in (notes + "因此仍需比较。", "背景。" * 255 + "必须考虑：" + original):
+            with self.subTest(notes=ambiguous_notes), self.assertRaisesRegex(ValueError, "无法安全移至补充页"):
+                service.assemble_final_deterministic(
+                    verification, report, {**ppt, "pages": [{**ppt["pages"][0], "speaker_notes": ambiguous_notes}]},
+                    [claim], ["SRC-1"], ["EV-1"], "1",
+                )
 
     def test_final_assembly_removes_unverified_claim_from_ordinary_spoken_notes(self):
         service = WorkflowService("secret", FakeRouter(), "system", {})
@@ -1156,10 +1165,10 @@ class WorkflowServiceTests(unittest.TestCase):
         output, _, _ = service.verify_claims(claims, evidence, [{"source_id": "SRC-1"}], "fast")
         result = output["results"][0]
 
-        self.assertEqual(result["support_status"], "unsupported")
-        self.assertEqual(result["action"], "remove")
+        self.assertEqual(result["support_status"], "cannot_determine")
+        self.assertEqual(result["action"], "mark_unverified")
         self.assertEqual(result["valid_evidence_ids"], [])
-        self.assertEqual(result["issue_codes"], ["source_mismatch", "citation_missing"])
+        self.assertEqual(result["issue_codes"], ["source_mismatch"])
 
     def test_verification_marks_claim_without_current_citation_unverified(self):
         service = WorkflowService("secret", FakeRouter(), "system", {"P8": "verify"})
@@ -1390,6 +1399,327 @@ class WorkflowServiceTests(unittest.TestCase):
 
         self.assertEqual(output["final_report"]["markdown"], "因此仍需验证。下一步。继续研究。")
         self.assertEqual(usage["total_tokens"], 0)
+
+
+    def test_extract_claims_checks_storyline_and_page_anchors_in_existing_batches(self):
+        service = WorkflowService("secret", FakeRouter(), "system", {"P7": "claims"})
+        story = "试验已完成，结果待复核"
+        pages = [
+            {"page_id": "SL-01", "title": "温度升高", "purpose": "结果待复核",
+             "on_slide_text": ["记录温度", "复测样品"], "speaker_notes": "初次测量"},
+            {"page_id": "SL-02", "on_slide_text": ["记录压力"], "speaker_notes": "复查仪器"},
+        ]
+        calls = []
+
+        def claim(location, location_id, original):
+            return {
+                "claim_id": "temporary", "location_type": location, "section_or_page_id": location_id,
+                "original_text": original, "atomic_claim": "归纳后的声明", "claim_type": "other",
+                "cited_evidence_ids": [], "risk_level": "low",
+            }
+
+        def generate(stage, tier, payload, validator=None, **options):
+            label = payload["batch_label"]
+            calls.append((label, payload["ppt_package"]["storyline"]))
+            valid, invalid = {
+                "report": (
+                    [claim("report_section", "S1", "报告原句")],
+                    [claim("report_section", "S1", "报告中的改写"), claim("ppt_slide", "SL-01", "报告原句")],
+                ),
+                "ppt_page_1": (
+                    [claim("ppt_slide", "SL-01", "试验已完成"), claim("ppt_storyline", "SL-01", story),
+                     claim("ppt_speaker_note", "SL-01", "温度升高"), claim("ppt_slide", "SL-02", "记录温度"),
+                     claim("ppt_slide", "SL-01", "初次测量"), claim("ppt_storyline", "storyline", "结果待复核")],
+                    [claim("ppt_slide", "SL-01", "记录压力"), claim("ppt_speaker_note", "SL-01", "结果待复核"),
+                     claim("ppt_slide", "SL-01", "记录温度\n复测样品"), claim("ppt_slide", "SL-01", "仅在封面标题"),
+                     claim("report_section", "S1", "温度升高")],
+                ),
+                "ppt_page_2": (
+                    [claim("ppt_slide", "SL-02", "记录压力")],
+                    [claim("ppt_storyline", "storyline", story)],
+                ),
+            }[label]
+            for item in invalid:
+                with self.subTest(item=item), self.assertRaisesRegex(ValueError, "未逐字"):
+                    validator({"claim_set_version": "1", "claims": [item], "extraction_notes": []})
+            for index, item in enumerate(valid):
+                item["claim_id"] = "tmp-%d" % index
+            return validator({"claim_set_version": "1", "claims": valid, "extraction_notes": []}), {}, {}
+
+        service.generate = generate
+        result, _, metadata = service.extract_claims(
+            {"report_markdown": "报告原句"}, {"deck_title": "仅在封面标题", "storyline": story, "pages": pages}, [], "fast",
+        )
+
+        self.assertEqual(calls, [("report", ""), ("ppt_page_1", story), ("ppt_page_2", "")])
+        self.assertEqual(metadata["batches"], 3)
+        self.assertEqual(
+            [(item["location_type"], item["section_or_page_id"]) for item in result["claims"]],
+            [("report_section", "S1"), ("ppt_storyline", "storyline"), ("ppt_storyline", "storyline"),
+             ("ppt_slide", "SL-01"), ("ppt_slide", "SL-01"), ("ppt_speaker_note", "SL-01"),
+             ("ppt_storyline", "storyline"), ("ppt_slide", "SL-02")],
+        )
+        self.assertEqual(len(result["extraction_notes"]), 5)
+        self.assertIn("ppt_slide/SL-01 → ppt_storyline/storyline", result["extraction_notes"][0])
+
+    def test_extract_claims_keeps_six_item_cap_when_storyline_area_is_empty(self):
+        service = WorkflowService("secret", FakeRouter(), "system", {"P7": "claims"})
+        bullets = ["事实 %d" % index for index in range(7)]
+        calls = []
+
+        def generate(stage, tier, payload, validator=None, **options):
+            calls.append(payload["batch_label"])
+            self.assertEqual(payload["ppt_package"]["storyline"], "")
+            claims = []
+            if payload["ppt_package"]["pages"]:
+                claims = [{
+                    "claim_id": "tmp-%d" % index, "location_type": "ppt_slide", "section_or_page_id": "SL-01",
+                    "original_text": text, "atomic_claim": text, "claim_type": "other",
+                    "cited_evidence_ids": [], "risk_level": "low",
+                } for index, text in enumerate(bullets)]
+                with self.assertRaisesRegex(ValueError, "单批声明超过 6 条"):
+                    validator({"claim_set_version": "1", "claims": claims, "extraction_notes": []})
+                empty_storyline_claim = {**claims[0], "location_type": "ppt_storyline", "section_or_page_id": "storyline"}
+                checked = validator({"claim_set_version": "1", "claims": [empty_storyline_claim], "extraction_notes": []})
+                self.assertEqual(checked["claims"][0]["location_type"], "ppt_slide")
+                self.assertEqual(checked["claims"][0]["section_or_page_id"], "SL-01")
+            return validator({"claim_set_version": "1", "claims": claims[:6], "extraction_notes": []}), {}, {}
+
+        service.generate = generate
+        result, _, _ = service.extract_claims({}, {"storyline": "", "pages": [
+            {"page_id": "SL-01", "on_slide_text": bullets},
+        ]}, [], "fast")
+        self.assertEqual(calls, ["report", "ppt_page_1"])
+        self.assertEqual(len(result["claims"]), 6)
+
+    def test_final_assembly_withholds_storyline_when_legacy_claims_locate_only_there(self):
+        service = WorkflowService("secret", FakeRouter(), "system", {})
+        original = "原料只来自甲地"
+        second = "所有样品均达到质量要求"
+        legacy = {
+            "claim_id": "CL-1", "location_type": "ppt_slide", "section_or_page_id": "SL-01",
+            "original_text": original, "atomic_claim": original,
+        }
+        claims = [legacy, {**legacy, "claim_id": "CL-2", "original_text": second, "atomic_claim": second},
+                  {**legacy, "claim_id": "CL-3", "location_type": "ppt_storyline", "section_or_page_id": "storyline",
+                   "original_text": "本季度试验已经完成", "atomic_claim": "本季度试验已经完成"}]
+        verification = {"results": [
+            {"claim_id": "CL-1", "action": "remove", "support_status": "unsupported", "explanation": original},
+            {"claim_id": "CL-2", "action": "revise", "support_status": "partially_supported",
+             "revised_claim": "甲组在当前测试中达到质量要求。", "explanation": "范围有限"},
+            {"claim_id": "CL-3", "action": "keep", "support_status": "supported", "explanation": "证据支持"},
+        ]}
+        report = {"report_title": "调研报告", "report_markdown": "报告正文"}
+        storyline = original + "，样品因此必须重新筛选，并且本季度试验已经完成。" + second
+        page = {"page_id": "SL-01", "title": "研究发现", "on_slide_text": ["记录温度变化"]}
+        ppt = {"deck_title": "研究汇报", "pages": [page], "storyline": storyline}
+
+        output, usage = service.assemble_final_deterministic(verification, report, ppt, claims, [], [])
+
+        self.assertEqual(output["completion_status"], "partial")
+        self.assertEqual(output["omissions"], [{"scope": "ppt_storyline", "claim_ids": ["CL-1", "CL-2", "CL-3"]}])
+        self.assertEqual(output["final_ppt"]["storyline"], P9_STORYLINE_OMITTED)
+        self.assertEqual(output["final_ppt"]["pages"][0]["on_slide_text"], page["on_slide_text"])
+        self.assertEqual(output["final_report"]["markdown"], "报告正文")
+        self.assertEqual([entry["action"] for entry in output["change_log"]], ["withheld"] * 3)
+        self.assertNotIn(original, json.dumps(output, ensure_ascii=False))
+        self.assertEqual(usage["total_tokens"], 0)
+        self.assertEqual(ppt["storyline"], storyline)
+        self.assertEqual(ppt["pages"][0]["on_slide_text"], ["记录温度变化"])
+        self.assertEqual([row["action"] for row in verification["results"]], ["remove", "revise", "keep"])
+
+        with self.assertRaisesRegex(ValueError, "主线暂缓交付状态与内容不一致"):
+            validate_final(output, ["CL-1", "CL-2", "CL-3"], [], [], verification,
+                           allow_storyline_omission=False)
+        with self.assertRaisesRegex(ValueError, "暂缓交付的声明与变更记录不一致"):
+            validate_final({**output, "omissions": [{"scope": "ppt_storyline", "claim_ids": ["CL-1"]}]},
+                           ["CL-1", "CL-2", "CL-3"], [], [], verification)
+
+    def test_final_assembly_refuses_unsafe_storyline_omission(self):
+        service = WorkflowService("secret", FakeRouter(), "system", {})
+        original = "原料只来自甲地"
+        claim = {"claim_id": "CL-1", "location_type": "ppt_slide", "section_or_page_id": "SL-01",
+                 "original_text": original, "atomic_claim": original}
+        verification = {"results": [{"claim_id": "CL-1", "action": "remove", "explanation": "缺少证据"}]}
+        report = {"report_title": "调研报告", "report_markdown": "报告正文"}
+        page = {"page_id": "SL-01", "title": "研究发现", "on_slide_text": ["记录温度变化"]}
+        ppt = {"deck_title": "研究汇报", "pages": [page], "storyline": original}
+        cases = [
+            (report, {**ppt, "storyline": original + "。" + original}, claim),
+            (report, {**ppt, "storyline": original + "。" + original + "！"},
+             {**claim, "original_text": original + "。"}),
+            ({**report, "report_markdown": original}, ppt, claim),
+            ({**report, "figure_recommendations": [{"purpose": original}]}, ppt, claim),
+            (report, {**ppt, "pages": [{**page, "speaker_notes": original}]}, claim),
+            (report, ppt, {**claim, "section_or_page_id": "SL-99"}),
+            (report, {**ppt, "storyline": "原料仅来自甲地"},
+             {**claim, "location_type": "ppt_storyline", "section_or_page_id": "storyline"}),
+        ]
+        for draft, deck, item in cases:
+            with self.subTest(draft=draft, deck=deck, item=item), self.assertRaises(ValueError):
+                service.assemble_final_deterministic(verification, draft, deck, [item], [], [])
+
+        with patch("workflow_service.render_linked_report", return_value=original):
+            with self.assertRaisesRegex(ValueError, "仍出现在终稿"):
+                service.assemble_final_deterministic(verification, report, ppt, [claim], [], [],
+                                                     evidence_records=[], source_records=[])
+
+    def test_final_assembly_fails_closed_for_storyline_claim_requiring_an_edit(self):
+        service = WorkflowService("secret", FakeRouter(), "system", {})
+        original = "原料只来自甲地"
+        claim = {"claim_id": "CL-1", "location_type": "ppt_storyline", "section_or_page_id": "storyline",
+                 "original_text": original, "atomic_claim": original}
+        report = {"report_title": "调研报告", "report_markdown": "报告正文"}
+        page = {"page_id": "SL-01", "title": "研究发现", "on_slide_text": [original],
+                "purpose": "", "speaker_notes": "", "visual_suggestion": "", "evidence_ids": [],
+                "figure_refs": [], "source_citations": []}
+        ppt = {"deck_title": "研究汇报", "pages": [page], "storyline": original}
+        for action in ("remove", "revise", "mark_unverified"):
+            verification = {"results": [{"claim_id": "CL-1", "action": action, "explanation": "缺少证据"}]}
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "PPT 主线声明 CL-1"):
+                service.assemble_final_deterministic(verification, report, ppt, [claim], [], [])
+        self.assertEqual(ppt["storyline"], original)
+        self.assertEqual(ppt["pages"][0]["on_slide_text"], [original])
+        verification = {"results": [{"claim_id": "CL-1", "action": "keep",
+                                     "support_status": "supported", "explanation": "证据支持"}]}
+        output, _ = service.assemble_final_deterministic(verification, report, ppt, [claim], [], [])
+        self.assertEqual(output["final_ppt"]["storyline"], original)
+
+    def test_final_assembly_blocks_title_and_cross_field_claim_revisions(self):
+        service = WorkflowService("secret", FakeRouter(), "system", {})
+        original = "升温显著改善样品稳定性"
+        revised = "升温后样品稳定性仍待确认"
+        claim = {"claim_id": "CL-1", "location_type": "ppt_slide", "section_or_page_id": "SL-01",
+                 "original_text": original, "atomic_claim": original}
+        report = {"report_title": "调研报告", "report_markdown": "报告正文"}
+        page = {"page_id": "SL-01", "title": original, "on_slide_text": ["记录温度变化"],
+                "purpose": "", "speaker_notes": "", "visual_suggestion": "", "evidence_ids": [],
+                "figure_refs": [], "source_citations": []}
+        ppt = {"deck_title": "研究汇报", "pages": [page], "storyline": "汇报结构"}
+        verification = {"results": [{"claim_id": "CL-1", "action": "revise",
+                                     "support_status": "partially_supported", "revised_claim": revised,
+                                     "explanation": "证据范围有限"}]}
+        cases = {
+            "title": ({"title": original}, {}),
+            "repeated_title": ({"title": original + "；" + original}, {}),
+            "negated_title": ({"title": "尚无证据表明" + original}, {}),
+            "title_and_bullet": ({"title": original, "on_slide_text": [original]}, {}),
+            "purpose": ({"title": "研究发现", "purpose": original}, {}),
+            "storyline_and_bullet": ({"title": "研究发现", "on_slide_text": [original]}, {"storyline": original}),
+            "navigation_title_and_bullet": ({"title": "研究发现", "on_slide_text": [original],
+                                             "navigation_title": original}, {}),
+            "figure_and_bullet": ({"title": "研究发现", "on_slide_text": [original],
+                                   "figure_refs": [{"intended_use": original}]}, {}),
+            "note_and_bullet": ({"title": "研究发现", "on_slide_text": [original], "speaker_notes": original}, {}),
+            "repeated_bullet": ({"title": "研究发现", "on_slide_text": [original + "；" + original]}, {}),
+            "other_page": ({"title": "研究发现", "on_slide_text": [original]},
+                           {"pages": [{**page, "title": "研究发现", "on_slide_text": [original]},
+                                      {**page, "page_id": "SL-02", "title": "重复讨论", "speaker_notes": original}]}),
+        }
+        for name, (page_changes, deck_changes) in cases.items():
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "PPT 声明 CL-1 出现在未能一并修订的字段"):
+                service.assemble_final_deterministic(verification, report,
+                                                     {**ppt, "pages": [{**page, **page_changes}], **deck_changes},
+                                                     [claim], [], [])
+
+    def test_final_assembly_localizes_only_the_known_report_audit_phrase(self):
+        service = WorkflowService("secret", FakeRouter(), "system", {})
+        ppt = {"deck_title": "研究汇报", "storyline": "比较研究方法。", "pages": [{
+            "page_id": "SL-01", "navigation_title": "研究方法", "title": "研究方法",
+            "on_slide_text": ["比较测定结果"], "speaker_notes": "先说明测量条件。",
+        }]}
+        verification = {"results": []}
+        report = {"report_title": "调研报告", "report_markdown": "补充可回溯的evidence_id，以便复核。"}
+        output, _ = service.assemble_final_deterministic(verification, report, ppt, [], [], [])
+        self.assertEqual(output["final_report"]["markdown"], "补充可追溯的证据条目，以便复核。")
+        for fragment in ("可回溯的evidence_ids", "其他evidence_id", "可回溯的evidence_id字段后含source_id"):
+            with self.subTest(fragment=fragment):
+                report["report_markdown"] = "补充" + fragment
+                with self.assertRaisesRegex(ValueError, "P9 客户报告泄露内部审计字段"):
+                    service.assemble_final_deterministic(verification, report, ppt, [], [], [])
+
+    def test_final_assembly_prioritizes_exact_slide_claim_over_earlier_similar_sentence(self):
+        service = WorkflowService("secret", FakeRouter(), "system", {})
+        original = "样品暴露时间决定最终稳定性"
+        qualified = "现有证据不能断定样品暴露时间决定最终的稳定性。"
+        claim = {"claim_id": "CL-1", "location_type": "ppt_slide", "section_or_page_id": "SL-01",
+                 "original_text": original, "atomic_claim": original}
+        report = {"report_title": "调研报告", "report_markdown": "报告正文"}
+        ppt = {"deck_title": "研究汇报", "storyline": "汇报结构", "pages": [{
+            "page_id": "SL-01", "navigation_title": "检测结果", "title": "检测结果",
+            "on_slide_text": [qualified, original], "speaker_notes": "先说明测量条件。",
+        }]}
+        verification = {"results": [{"claim_id": "CL-1", "action": "remove",
+                                     "support_status": "unsupported", "explanation": "证据不支持"}]}
+
+        output, _ = service.assemble_final_deterministic(verification, report, ppt, [claim], [], [])
+
+        self.assertEqual(output["final_ppt"]["pages"][0]["on_slide_text"], [qualified])
+        self.assertEqual(output["change_log"][0]["action"], "removed")
+        self.assertEqual(ppt["pages"][0]["on_slide_text"], [qualified, original])
+
+    def test_final_assembly_moves_overflowing_note_revision_and_removes_original_claim(self):
+        service = WorkflowService("secret", FakeRouter(), "system", {})
+        original = "原始临床数据描述。"
+        claim = {"claim_id": "CL-1", "location_type": "ppt_speaker_note", "section_or_page_id": "SL-01",
+                 "original_text": original, "atomic_claim": original, "cited_evidence_ids": ["EV-1"]}
+        revision = "核验后应保留的完整适用条件與统计限定。" * 5
+        verification = {"results": [{"claim_id": "CL-1", "support_status": "partially_supported", "action": "revise",
+                                     "revised_claim": revision, "valid_evidence_ids": ["EV-1"], "explanation": "補充限定"}]}
+        report = {"report_title": "t", "report_markdown": "report", "used_evidence_ids": ["EV-1"], "open_issues": []}
+        notes = "背景。" * 255 + original
+        ppt = {"deck_title": "d", "storyline": "s", "pages": [{
+            "page_id": "SL-01", "title": "t", "purpose": "p", "on_slide_text": ["可靠要点"],
+            "visual_suggestion": "", "speaker_notes": notes, "evidence_ids": ["EV-1"],
+            "figure_refs": [], "source_citations": [],
+        }]}
+        output, _ = service.assemble_final_deterministic(verification, report, ppt, [claim], ["SRC-1"], ["EV-1"], "1")
+        self.assertEqual(output["final_ppt"]["pages"][0]["speaker_notes"], "背景。" * 255)
+        self.assertEqual(len(output["final_ppt"]["pages"]), 2)
+        self.assertEqual(output["final_ppt"]["pages"][1]["speaker_notes"], revision)
+        self.assertEqual(ppt["pages"][0]["speaker_notes"], notes)
+
+        for ambiguous_notes in (notes + "因此仍需比较。", "背景。" * 255 + "必须考虑：" + original):
+            with self.subTest(notes=ambiguous_notes), self.assertRaisesRegex(ValueError, "无法安全移至补充页"):
+                service.assemble_final_deterministic(
+                    verification, report, {**ppt, "pages": [{**ppt["pages"][0], "speaker_notes": ambiguous_notes}]},
+                    [claim], ["SRC-1"], ["EV-1"], "1",
+                )
+
+
+    def test_verification_rejects_mixed_foreign_and_unshown_evidence(self):
+        service = WorkflowService("secret", FakeRouter(), "system", {"P8": "verify"})
+        claim = {"cited_evidence_ids": ["EV-1", "EV-3"]}
+        base = {"support_status": "supported", "valid_evidence_ids": ["EV-1"]}
+        self.assertEqual(service.enforce_current_citation(base, claim, {"EV-1"})["support_status"], "supported")
+        for ids in (["EV-1", "EV-2"], ["EV-1", "EV-3"], ["EV-2"]):
+            with self.subTest(ids=ids):
+                result = service.enforce_current_citation(
+                    {**base, "valid_evidence_ids": ids}, claim, {"EV-1", "EV-2"},
+                )
+                self.assertEqual(result["support_status"], "cannot_determine")
+                self.assertEqual(result["valid_evidence_ids"], [])
+
+    def test_verification_does_not_merge_negation_or_different_numbers(self):
+        service = WorkflowService("secret", FakeRouter(), "system", {"P8": "verify"})
+        texts = ["疗效提高 1.5%", "疗效提高 15%", "疗效未提高 1.5%", "疗效提高 1.5%"]
+        claims = {"claim_set_version": "1", "claims": [
+            {"claim_id": "CL-%d" % i, "atomic_claim": text, "claim_type": "efficacy",
+             "risk_level": "high", "cited_evidence_ids": ["EV-1"]}
+            for i, text in enumerate(texts)
+        ]}
+        seen = []
+        def generate(stage, tier, payload, validator=None, **options):
+            items = payload["claims"]["claims"]
+            seen.extend(item["claim_id"] for item in items)
+            results = [{"claim_id": item["claim_id"], "source_identity": {"matched": True, "source_ids": ["SRC-1"]},
+                        "support_status": "supported", "issue_codes": ["none"], "explanation": "支持",
+                        "action": "keep", "revised_claim": None, "valid_evidence_ids": ["EV-1"]} for item in items]
+            return validator({"results": results}), {}, {"model": "flash"}
+        service.generate = generate
+        output, _, _ = service.verify_claims(claims, [{"evidence_id": "EV-1", "source_id": "SRC-1"}], [{"source_id": "SRC-1"}], "fast")
+        self.assertEqual(seen, ["CL-0", "CL-1", "CL-2"])
+        self.assertEqual(len(output["results"]), 4)
 
 
 if __name__ == "__main__":

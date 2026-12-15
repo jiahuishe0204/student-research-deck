@@ -78,27 +78,24 @@ class WorkflowService:
         self._context.task_id = task_id
 
     @staticmethod
-    def enforce_current_citation(result, claim):
-        """Fail closed when the model supports a claim only with a different citation."""
+    def enforce_current_citation(result, claim, shown_evidence_ids):
+        """Require all supporting evidence to be shown and assigned to this claim."""
+        if result.get("support_status") not in ("supported", "partially_supported"):
+            return result
         cited = set(claim.get("cited_evidence_ids", []))
         valid = set(result.get("valid_evidence_ids", []))
-        if result.get("support_status") not in ("supported", "partially_supported") or cited.intersection(valid):
+        allowed = cited.intersection(shown_evidence_ids)
+        if valid and valid <= allowed:
             return result
-        checked = dict(result)
-        if cited:
-            checked.update({
-                "support_status": "unsupported", "action": "remove", "revised_claim": None,
-                "valid_evidence_ids": [], "issue_codes": ["source_mismatch", "citation_missing"],
-                "explanation": "当前声明绑定的证据编号不支持该结论；同源其他证据只能作为改正建议，原引用按不支持处理。 " + result.get("explanation", ""),
-            })
+        if cited and valid:
+            issue_codes = ["source_mismatch"]
+            explanation = "核验结论使用了未分配给当前声明或未展示的证据，原引用能否支持该结论尚待核实。"
         else:
-            checked.update({
-                "support_status": "cannot_determine", "action": "mark_unverified",
-                "valid_evidence_ids": [], "issue_codes": ["citation_missing", "evidence_missing"],
-                "revised_claim": result.get("revised_claim") or claim.get("atomic_claim"),
-                "explanation": "当前声明没有绑定可核验的证据编号；其他证据只能作为补引建议，原声明先标记未核实。 " + result.get("explanation", ""),
-            })
-        return checked
+            issue_codes = ["citation_missing", "evidence_missing"]
+            explanation = "核验结果没有提供可用于确认当前声明的原引用，结论尚待核实。"
+        return {**result, "support_status": "cannot_determine", "action": "mark_unverified",
+                "revised_claim": None, "valid_evidence_ids": [], "issue_codes": issue_codes,
+                "source_identity": {"matched": False, "source_ids": []}, "explanation": explanation}
 
     @staticmethod
     def _claim_complexity(claim, evidence_by_id):
@@ -1272,415 +1269,10 @@ class WorkflowService:
         return output, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "attempts": 0}
 
     def assemble_final_deterministic(self, verification, report, ppt, claims, source_ids, evidence_ids, evidence_version="1.0", evidence_records=None, source_records=None, figure_records=None, reviewed_page_edits=None):
-        """Apply verified edits without asking the model to reproduce the full delivery."""
-        claim_ids = self._ids(claims, "claim_id", "最终装配声明编号缺失或重复")
-        results = {item["claim_id"]: item for item in verification.get("results", [])}
-        if set(results) != set(claim_ids):
-            raise ValueError("最终装配必须包含全部声明的核验结果")
-        markdown = str(report.get("report_markdown", ""))
-        pages = copy.deepcopy(ppt.get("pages", []))
-        pages_by_id = {page.get("page_id"): page for page in pages}
-        original_markdown = markdown
-        original_pages = copy.deepcopy(pages_by_id)
-        open_issues = list(report.get("open_issues", []))
-        change_log = []
-        overflow_revisions = []
-        resolved_page_claim_text = {}
-        action_names = {"keep": "kept", "revise": "revised", "remove": "removed", "mark_unverified": "marked_unverified"}
-
-        def replace_once(text, original, replacement):
-            candidates = [original, original.rstrip("。；;，,"), original.strip()]
-            # P7 may normalize a well-known gene symbol to its protein name
-            # while copying the rest of the sentence exactly. Treat only this
-            # explicit alias as equivalent; do not fall back to replacing the
-            # whole surrounding sentence, which can contain other claims.
-            aliases = (("Claudin18.2", "CLDN18.2"), ("CLDN18.2", "Claudin18.2"))
-            for source, target in aliases:
-                if source in original:
-                    candidates.append(original.replace(source, target))
-            if "：" in original and len(original.rsplit("：", 1)[-1].strip()) >= 6:
-                candidates.append(original.rsplit("：", 1)[-1].strip().rstrip("。；;，,"))
-            for candidate in dict.fromkeys(item for item in candidates if item):
-                if candidate in text:
-                    return text.replace(candidate, replacement, 1), True
-            return text, False
-
-        def replace_unique_similar_sentence(text, original, replacement):
-            """Repair punctuation/alias drift without guessing among matches."""
-            def normalized(value):
-                return re.sub(r"[^0-9A-Za-z\u4e00-\u9fff%]+", "", str(value)).lower()
-
-            target = normalized(original)
-            target_bigrams = {target[index:index + 2] for index in range(max(0, len(target) - 1))}
-            if len(target_bigrams) < 8:
-                return text, False
-            candidates = []
-            for match in re.finditer(r"[^\n。！？!?]+[。！？!?]?", text):
-                sentence = match.group(0)
-                current = normalized(sentence)
-                if not current:
-                    continue
-                coverage = sum(item in current for item in target_bigrams) / len(target_bigrams)
-                if coverage >= 0.72:
-                    candidates.append((coverage, match.start(), match.end(), sentence))
-            candidates.sort(reverse=True)
-            if not candidates or (len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.08):
-                return text, False
-            _, start, end, sentence = candidates[0]
-            trailing = sentence[-1] if sentence and sentence[-1] in "。！？!?" and replacement else ""
-            return text[:start] + replacement.rstrip("。！？!?") + trailing + text[end:], True
-
-        def append_verification_note(page, claim_id, replacement):
-            note = replacement
-            current = str(page.get("speaker_notes", "")).strip()
-            candidate = (current + "\n" + note).strip()
-            if len(candidate) > PPT_DENSITY_LIMITS["speaker_notes_max"]:
-                return False
-            page["speaker_notes"] = candidate
-            return True
-
-        def defer_page_revision(claim, replacement, result):
-            overflow_revisions.append({
-                "page_id": claim.get("section_or_page_id"),
-                "claim_id": claim.get("claim_id"),
-                "text": str(replacement or "").strip(),
-                "evidence_ids": list(result.get("valid_evidence_ids", [])),
-            })
-
-        def unique_embedded_numeric_line(page, claim_text):
-            """Locate one longer slide bullet that conservatively contains a numeric claim."""
-            numeric_anchors = re.findall(r"(?:[IVX]+期|\d+(?:\.\d+)?%?)", claim_text)
-            han = "".join(re.findall(r"[\u4e00-\u9fff]", claim_text))
-            bigrams = {han[index:index + 2] for index in range(max(0, len(han) - 1))}
-            if not numeric_anchors or len(bigrams) < 4:
-                return None
-            matches = []
-            for index, line in enumerate(page.get("on_slide_text", [])):
-                text = str(line)
-                coverage = sum(item in text for item in bigrams) / len(bigrams)
-                if all(anchor in text for anchor in numeric_anchors) and coverage >= 0.7:
-                    matches.append(index)
-            return matches[0] if len(matches) == 1 else None
-
-        def slide_replacement(page, index, candidate, replacement, claim, result):
-            other_characters = sum(len(str(line)) for position, line in enumerate(page.get("on_slide_text", [])) if position != index)
-            if len(replacement) <= PPT_DENSITY_LIMITS["bullet_characters_max"] and len(candidate) <= PPT_DENSITY_LIMITS["bullet_characters_max"] and other_characters + len(candidate) <= PPT_DENSITY_LIMITS["page_characters_max"]:
-                return candidate
-            if append_verification_note(page, claim["claim_id"], replacement):
-                return ""
-            defer_page_revision(claim, replacement, result)
-            return ""
-
-        def replace_note_verification(page, claim, replacement, result):
-            """Replace the exact note claim or defer the full revision intact."""
-            notes = str(page.get("speaker_notes", ""))
-            revised, located = replace_once(notes, claim["original_text"], replacement)
-            atomic = str(claim.get("atomic_claim") or "").strip()
-            if not located and atomic:
-                revised, located = replace_once(notes, atomic, replacement)
-            if not located:
-                revised, located = replace_unique_similar_sentence(
-                    notes, atomic or claim["original_text"], replacement
-                )
-            if not located:
-                return False
-            if len(revised) <= PPT_DENSITY_LIMITS["speaker_notes_max"]:
-                page["speaker_notes"] = revised
-            else:
-                # Retain the original notes and put the complete verified
-                # replacement on a supplementary page; never truncate it.
-                defer_page_revision(claim, replacement, result)
-            return True
-
-        for claim in claims:
-            result = results[claim["claim_id"]]
-            action = result["action"]
-            change_log.append({"claim_id": claim["claim_id"], "action": action_names[action], "reason": result["explanation"]})
-            if action == "keep":
-                continue
-            claim_original_text = claim["original_text"]
-            original = claim_original_text
-            atomic = str(claim.get("atomic_claim") or "").strip()
-            page = None
-            if claim["location_type"] == "report_section":
-                search_space = markdown
-            else:
-                search_page = pages_by_id.get(claim["section_or_page_id"], {})
-                if claim["location_type"] == "ppt_speaker_note":
-                    search_space = str(search_page.get("speaker_notes", ""))
-                elif claim["location_type"] == "ppt_visual":
-                    search_space = str(search_page.get("visual_suggestion", ""))
-                elif claim["location_type"] == "ppt_slide":
-                    search_space = "\n".join([
-                        str(search_page.get("title", "")), str(search_page.get("purpose", "")),
-                        "\n".join(search_page.get("on_slide_text", [])),
-                    ])
-                else:
-                    search_space = "\n".join([
-                        str(search_page.get("title", "")), str(search_page.get("purpose", "")),
-                        "\n".join(search_page.get("on_slide_text", [])),
-                        str(search_page.get("visual_suggestion", "")), str(search_page.get("speaker_notes", "")),
-                    ])
-            if original not in search_space and atomic and atomic.rstrip("。；;，,") in search_space:
-                original = atomic
-            replacement = result.get("revised_claim") or ""
-            if action == "mark_unverified":
-                if claim["location_type"] == "report_section":
-                    # A customer report must not present an unsupported claim
-                    # as a fact with a small audit label appended. Remove it
-                    # from the prose and retain the issue for review instead.
-                    issue = "尚待核实：" + (replacement or atomic or original).strip()
-                    if claim["section_or_page_id"] not in ("open_issues",) and not claim["section_or_page_id"].startswith("open_issues_"):
-                        if issue not in open_issues:
-                            open_issues.append(issue)
-                    replacement = ""
-                else:
-                    page_for_limit = pages_by_id.get(claim["section_or_page_id"], {})
-                    page_context = str(page_for_limit.get("title", "")) + str(page_for_limit.get("purpose", ""))
-                    if any(term in page_context for term in ("局限", "争议", "研究空白", "证据边界", "不足与展望")):
-                        replacement = (replacement or original) + "（未核实）"
-                    else:
-                        replacement = ""
-            located = False
-            if claim["location_type"] == "report_section":
-                markdown, located = replace_once(markdown, original, replacement)
-                if not located:
-                    markdown, located = replace_unique_similar_sentence(markdown, atomic or original, replacement)
-                if not located and (
-                    claim["section_or_page_id"] == "open_issues"
-                    or claim["section_or_page_id"].startswith("open_issues_")
-                ):
-                    matching = [index for index, item in enumerate(open_issues) if str(item).strip() == str(original).strip()]
-                    if len(matching) == 1:
-                        open_issues[matching[0]] = issue if action == "mark_unverified" else replacement
-                    else:
-                        open_issues.append(issue if action == "mark_unverified" else replacement)
-                    located = True
-            else:
-                page = pages_by_id.get(claim["section_or_page_id"])
-                if page:
-                    field = "speaker_notes" if claim["location_type"] == "ppt_speaker_note" else "visual_suggestion" if claim["location_type"] == "ppt_visual" else "on_slide_text"
-                    if field == "speaker_notes":
-                        located = replace_note_verification(page, claim, replacement, result)
-                    elif field == "visual_suggestion":
-                        page[field], located = replace_once(page.get(field, ""), original, replacement)
-                        if not located:
-                            page[field], located = replace_unique_similar_sentence(page.get(field, ""), atomic or original, replacement)
-                    else:
-                        for index, line in enumerate(page.get(field, [])):
-                            candidate, located = replace_once(line, original, replacement)
-                            if not located:
-                                candidate, located = replace_unique_similar_sentence(line, atomic or original, replacement)
-                            if located:
-                                page[field][index] = slide_replacement(page, index, candidate, replacement, claim, result)
-                                break
-                        if not located and action == "remove" and claim["location_type"] == "ppt_slide":
-                            embedded_index = unique_embedded_numeric_line(page, atomic or original)
-                            if embedded_index is not None:
-                                page["on_slide_text"].pop(embedded_index)
-                                located = True
-            if not located:
-                if page and claim["location_type"].startswith("ppt_"):
-                    # P7 can occasionally label the right page but the wrong
-                    # customer-facing field. Recover only an exact, unique
-                    # occurrence on that same page; never search other pages.
-                    alternative_slide_matches = []
-                    for index, line in enumerate(page.get("on_slide_text", [])):
-                        for candidate_text in (original, atomic):
-                            if candidate_text and candidate_text in str(line):
-                                alternative_slide_matches.append((index, candidate_text))
-                                break
-                    if len(alternative_slide_matches) == 1:
-                        index, candidate_text = alternative_slide_matches[0]
-                        line = str(page["on_slide_text"][index])
-                        revised_line = line.replace(candidate_text, replacement, 1)
-                        page["on_slide_text"][index] = slide_replacement(
-                            page, index, revised_line, replacement, claim, result
-                        )
-                        located = True
-                    elif replacement:
-                        visual = str(page.get("visual_suggestion", ""))
-                        visual_match = next((item for item in (original, atomic) if item and item in visual), "")
-                        if visual_match:
-                            page["visual_suggestion"] = visual.replace(visual_match, "", 1).strip(" ，,；;")
-                            if (len(replacement) <= PPT_DENSITY_LIMITS["bullet_characters_max"]
-                                    and sum(len(str(line)) for line in page.get("on_slide_text", [])) + len(replacement)
-                                    <= PPT_DENSITY_LIMITS["page_characters_max"]):
-                                page.setdefault("on_slide_text", []).append(replacement)
-                            elif not append_verification_note(page, claim["claim_id"], replacement):
-                                defer_page_revision(claim, replacement, result)
-                            located = True
-                    page_text = "\n".join([
-                        str(page.get("title", "")), str(page.get("purpose", "")),
-                        "\n".join(page.get("on_slide_text", [])),
-                        str(page.get("visual_suggestion", "")), str(page.get("speaker_notes", "")),
-                    ])
-                    if not located and replacement and replacement.strip() in page_text:
-                        located = True
-                    elif not located and action == "remove":
-                        key = (claim["section_or_page_id"], claim["location_type"])
-                        prior = resolved_page_claim_text.get(key, set())
-                        if original in prior or (atomic and atomic in prior):
-                            located = True
-                    elif not located and replacement:
-                        key = (claim["section_or_page_id"], claim["location_type"])
-                        if "revision:" + replacement.strip() in resolved_page_claim_text.get(key, set()):
-                            located = True
-            if not located:
-                originally_located = False
-                if claim["location_type"] == "report_section":
-                    # A prior overlapping claim may already have replaced this
-                    # sentence in the working draft. Prove location against
-                    # this claim's immutable P7 text before falling back to its
-                    # atomic paraphrase, which may never have appeared verbatim.
-                    for candidate_text in (claim_original_text, original, atomic):
-                        if candidate_text:
-                            _, originally_located = replace_once(original_markdown, candidate_text, "")
-                            if originally_located:
-                                break
-                else:
-                    original_page = original_pages.get(claim["section_or_page_id"], {})
-                    if claim["location_type"] == "ppt_speaker_note":
-                        original_text = str(original_page.get("speaker_notes", ""))
-                    elif claim["location_type"] == "ppt_visual":
-                        original_text = str(original_page.get("visual_suggestion", ""))
-                    elif claim["location_type"] == "ppt_slide":
-                        original_text = "\n".join([
-                            str(original_page.get("title", "")), str(original_page.get("purpose", "")),
-                            "\n".join(original_page.get("on_slide_text", [])),
-                        ])
-                    else:
-                        original_text = "\n".join([
-                            str(original_page.get("title", "")), str(original_page.get("purpose", "")),
-                            "\n".join(original_page.get("on_slide_text", [])),
-                            str(original_page.get("visual_suggestion", "")), str(original_page.get("speaker_notes", "")),
-                        ])
-                    _, originally_located = replace_once(original_text, original, "")
-                    if not originally_located and action == "remove" and claim["location_type"] == "ppt_slide":
-                        originally_located = unique_embedded_numeric_line(original_page, atomic or original) is not None
-                if originally_located:
-                    if action == "remove" or (action == "mark_unverified" and not replacement):
-                        # An earlier duplicate/overlapping claim may already
-                        # have removed this unsupported sentence from the
-                        # working draft. Treat that action as idempotent only
-                        # after proving the exact claim existed in the
-                        # immutable original report/page. Its uncertainty is
-                        # still retained in open_issues above.
-                        located = True
-                    if replacement and claim["location_type"] == "report_section":
-                        markdown += "\n\n核验修订：%s" % replacement
-                        located = True
-                    elif replacement and page and claim["location_type"] == "ppt_speaker_note":
-                        current_notes = str(page.get("speaker_notes", ""))
-                        # A prior claim on the same page may already have
-                        # applied this exact shared revision. Do not duplicate
-                        # it merely because this claim's original wording is
-                        # no longer present.
-                        if replacement.strip() in current_notes:
-                            located = True
-                        else:
-                            located = replace_note_verification(page, claim, replacement, result)
-                    elif replacement and page and claim["location_type"] == "ppt_visual":
-                        page["visual_suggestion"] = str(page.get("visual_suggestion", "")).replace(original, replacement, 1)
-                        located = True
-                    elif replacement and page and claim["location_type"] == "ppt_visual":
-                        page["visual_suggestion"] = str(page.get("visual_suggestion", "")).replace(original, replacement, 1)
-                        located = True
-                    elif replacement and page:
-                        candidate = replacement
-                        if len(candidate) <= PPT_DENSITY_LIMITS["bullet_characters_max"] and sum(len(str(line)) for line in page.get("on_slide_text", [])) + len(candidate) <= PPT_DENSITY_LIMITS["page_characters_max"]:
-                            page.setdefault("on_slide_text", []).append(candidate)
-                        else:
-                            if append_verification_note(page, claim["claim_id"], replacement):
-                                page.setdefault("on_slide_text", []).append("该结论已按证据限定，完整修订见备注。")
-                            else:
-                                defer_page_revision(claim, replacement, result)
-                        located = True
-                if not located:
-                    raise ValueError("无法在交付物中定位声明 %s，拒绝生成未落实核验结论的终稿" % claim["claim_id"])
-            if located and claim["location_type"].startswith("ppt_"):
-                key = (claim["section_or_page_id"], claim["location_type"])
-                resolved_page_claim_text.setdefault(key, set()).update(item for item in (original, atomic) if item)
-                if replacement:
-                    resolved_page_claim_text[key].add("revision:" + replacement.strip())
-
-        def clean_assembly_punctuation(value):
-            text = str(value or "")
-            # Verified removals can leave two consecutive connectors or stops.
-            # This is punctuation-only repair; it must not reintroduce a claim.
-            text = text.replace("此外，，因此", "因此")
-            text = re.sub(r"，{2,}", "，", text)
-            text = re.sub(r"。{2,}", "。", text)
-            text = re.sub(r"；{2,}", "；", text)
-            text = text.replace("。；", "。").replace("；。", "。").replace(".。", "。")
-            text = text.replace("。，", "。").replace("，。", "。")
-            # P8 may express an evidence boundary using an internal field name.
-            # Translate only this exact audit phrase; retain its uncertainty.
-            text = text.replace("但未提供对应 evidence_id 的独立证据条目", "但这一细节尚缺独立证据支持")
-            return text.strip()
-
-        markdown = clean_assembly_punctuation(markdown)
-        final_pages = [{
-            "page_id": page.get("page_id"), "navigation_title": page.get("navigation_title") or (page.get("title") if len(str(page.get("title") or "")) >= 2 else "研究主题"), "title": page.get("title"), "purpose": page.get("purpose", ""),
-            "on_slide_text": [clean_assembly_punctuation(item) for item in page.get("on_slide_text", []) if clean_assembly_punctuation(item) and not (len(clean_assembly_punctuation(item)) < 20 and clean_assembly_punctuation(item).endswith(("：", ":")))], "visual_suggestion": page.get("visual_suggestion", "") if any(re.search(r"https://[^\s|;，,）)]+", str(ref.get("locator", ""))) for ref in page.get("figure_refs", [])) else "",
-            "speaker_notes": clean_assembly_punctuation(page.get("speaker_notes", "")), "evidence_ids": page.get("evidence_ids", []),
-            "figure_refs": [ref for ref in page.get("figure_refs", []) if re.search(r"https://[^\s|;，,）)]+", str(ref.get("locator", "")))], "source_citations": page.get("source_citations", []),
-        } for page in pages]
-        output = {
-            "delivery_version": "P9-deterministic-1.0", "evidence_version": str(evidence_version),
-            "final_report": {"title": report.get("report_title", "调研报告"), "markdown": markdown, "used_evidence_ids": list(report.get("used_evidence_ids", evidence_ids))},
-            "final_ppt": {"deck_title": ppt.get("deck_title", "调研汇报"), "storyline": ppt.get("storyline", "证据驱动的研究综述"), "pages": final_pages},
-            "verification_note": "已按独立核验结果确定性应用保留、降级、删除和未核实标记。",
-            "open_issues": list(dict.fromkeys(item for item in open_issues if item)),
-            "source_ids": list(source_ids), "evidence_ids": list(evidence_ids), "change_log": change_log,
-        }
-        output["final_ppt"]["pages"], page_repairs = repair_verified_pages(
-            output["final_ppt"]["pages"], claims, verification, evidence_records
+        return self.assemble_reviewed_final_deterministic(
+            verification, report, ppt, claims, source_ids, evidence_ids, evidence_version,
+            evidence_records, source_records, figure_records, reviewed_page_edits,
         )
-        if page_repairs:
-            output["verification_note"] += " 已使用P8核验句自动重建页面：" + ", ".join(item["page_id"] for item in page_repairs)
-            repaired_claims = {claim_id for item in page_repairs for claim_id in item["claim_ids"]}
-            for entry in output["change_log"]:
-                if entry["claim_id"] in repaired_claims:
-                    entry["reason"] += "；已同步用于整页要点和讲稿重建。"
-        if reviewed_page_edits is not None:
-            output = apply_reviewed_page_revisions(output, reviewed_page_edits, claims, verification)
-        if overflow_revisions:
-            evidence_source_by_id = {item.get("evidence_id"): item.get("source_id") for item in (evidence_records or [])}
-            page_citations = {page.get("page_id"): page.get("source_citations", []) for page in pages}
-            groups = {}
-            for item in overflow_revisions:
-                if item["text"]:
-                    groups.setdefault(item["page_id"], []).append(item)
-            next_page = max([int(match.group(1)) for page in output["final_ppt"]["pages"]
-                             if (match := re.search(r"(\d+)$", str(page.get("page_id") or ""))) ] or [0]) + 1
-            for source_page_id, items in groups.items():
-                statements, used_ids, source_ids_for_page = [], [], set()
-                for item in items:
-                    if item["text"] not in statements:
-                        statements.append(item["text"])
-                    used_ids.extend(eid for eid in item["evidence_ids"] if eid in set(evidence_ids))
-                    source_ids_for_page.update(evidence_source_by_id.get(eid) for eid in item["evidence_ids"] if evidence_source_by_id.get(eid))
-                notes = "\n".join(statements)
-                if len(notes) > PPT_DENSITY_LIMITS["speaker_notes_max"]:
-                    raise ValueError("已核验的补充修订超出单页讲稿容量，不能截断科学限定：" + str(source_page_id))
-                source_citations = [citation for citation in page_citations.get(source_page_id, [])
-                                    if citation.get("source_id") in source_ids_for_page]
-                output["final_ppt"]["pages"].append({
-                    "page_id": "SL-%02d" % next_page, "navigation_title": "核验适用条件", "title": "研究结果的适用条件",
-                    "purpose": "补充呈现经核验后必须保留的研究条件与范围",
-                    "on_slide_text": ["关键结果需结合研究对象、队列构成与预设条件解读。"],
-                    "visual_suggestion": "以简洁文字卡片呈现适用条件及对应来源。",
-                    "speaker_notes": notes, "evidence_ids": list(dict.fromkeys(used_ids)),
-                    "figure_refs": [], "source_citations": source_citations,
-                })
-                next_page += 1
-            output["verification_note"] += " 已将无法安全放回原页的核验修订完整放入补充页。"
-        validate_final(output, claim_ids, source_ids, evidence_ids, verification)
-        if evidence_records is not None and source_records is not None:
-            output["final_report"]["markdown"] = render_linked_report(markdown, evidence_records, source_records, report.get("figure_recommendations", []), figure_records or [])
-            validate_final(output, claim_ids, source_ids, evidence_ids, verification)
-        return output, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "attempts": 0}
 
     def extract_claims(self, report, ppt, evidence_ids, tier):
         report_chunks = self._text_chunks(report.get("report_markdown", ""))
@@ -1693,11 +1285,12 @@ class WorkflowService:
         pages = ppt.get("pages", [])
         for index, page in enumerate(pages, 1):
             label = "ppt_page_%d" % index
-            batches.append(({}, {"deck_title": ppt.get("deck_title", ""), "storyline": ppt.get("storyline", ""), "pages": [page]}, label))
+            storyline = ppt.get("storyline", "") if index == 1 else ""
+            batches.append(({}, {"deck_title": ppt.get("deck_title", ""), "storyline": storyline, "pages": [page]}, label))
         merged_claims, merged_notes = [], []
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "attempts": 0}
 
-        def validate_batch(value):
+        def validate_batch(value, batch_report, batch_ppt):
             allowed = set(evidence_ids)
             removed = []
             for claim in value.get("claims", []):
@@ -1714,13 +1307,59 @@ class WorkflowService:
             checked = validate_claims(value, evidence_ids)
             if len(checked["claims"]) > self.CLAIMS_PER_BATCH_LIMIT:
                 raise ValueError("单批声明超过 %d 条上限" % self.CLAIMS_PER_BATCH_LIMIT)
+            page = next(iter(batch_ppt["pages"]), {})
+            ppt_sources = {("ppt_storyline", "storyline"): (batch_ppt["storyline"],)}
+            page_id = page.get("page_id")
+            if isinstance(page_id, str) and page_id.strip():
+                ppt_sources["ppt_slide", page_id] = (
+                    page.get("title", ""), page.get("purpose", ""), *page.get("on_slide_text", []),
+                )
+                ppt_sources["ppt_speaker_note", page_id] = (page.get("speaker_notes", ""),)
+
+            for claim in checked["claims"]:
+                location = claim["location_type"]
+                location_id = claim["section_or_page_id"]
+                original = claim["original_text"]
+                reported_location = (location, location_id)
+                sources = ppt_sources.get(reported_location, ())
+                if location == "report_section" and batch_report:
+                    if location_id == "open_issues" or location_id.startswith("open_issues_"):
+                        if original.strip() and original in batch_report.get("open_issues", []):
+                            continue
+                    else:
+                        sources = (batch_report.get("report_markdown", ""),)
+                if original.strip() and any(isinstance(source, str) and original in source for source in sources):
+                    continue
+                ambiguity = ""
+                if location != "report_section" and page and original.strip():
+                    matches = [
+                        candidate for candidate, texts in ppt_sources.items()
+                        if any(isinstance(source, str) and original in source for source in texts)
+                    ]
+                    if len(matches) == 1:
+                        corrected_type, corrected_id = matches[0]
+                        claim["location_type"] = corrected_type
+                        claim["section_or_page_id"] = corrected_id
+                        checked["extraction_notes"].append(
+                            "程序已按当前批次唯一逐字来源修正声明 %s 的定位：%s/%s → %s/%s"
+                            % (claim["claim_id"], location, location_id, corrected_type, corrected_id)
+                        )
+                        continue
+                    if len(matches) > 1:
+                        positions = "、".join("%s/%s" % position for position in matches)
+                        ambiguity = "。原句同时匹配 %s，请摘录包含本处限定词的连续原文" % positions
+                raise ValueError(
+                    "P7 声明 %s 的 original_text 未逐字出现在当前批次标注的位置 %s/%s%s"
+                    % (claim["claim_id"], location, location_id, ambiguity)
+                )
             return checked
 
         for batch_report, batch_ppt, label in batches:
             partial, partial_usage, _ = self.generate(
                 "P7", tier,
                 {"report": batch_report, "ppt_package": batch_ppt, "evidence_ids": evidence_ids, "batch_label": label, "output_contract": load_contract("P7")},
-                validate_batch, max_tokens=4000, max_attempts=3,
+                lambda value: validate_batch(value, batch_report, batch_ppt),
+                max_tokens=4000, max_attempts=3,
             )
             merged_claims.extend(partial["claims"])
             merged_notes.extend("%s: %s" % (label, note) for note in partial["extraction_notes"])
@@ -1745,24 +1384,16 @@ class WorkflowService:
         source_by_id = {item.get("source_id"): item for item in source_records if isinstance(item, dict) and item.get("source_id")}
         groups = []
 
-        def normalized_claim(item):
-            text = re.sub(r"\[[^\]]+\]", "", str(item.get("atomic_claim", "")))
-            return re.sub(r"[^0-9A-Za-z\u4e00-\u9fff%]+", "", text).lower()
-
         def same_deterministic_claim(left, right):
             if left.get("claim_type") != right.get("claim_type") or left.get("risk_level") != right.get("risk_level"):
                 return False
             if set(left.get("cited_evidence_ids", [])) != set(right.get("cited_evidence_ids", [])):
                 return False
-            left_text, right_text = normalized_claim(left), normalized_claim(right)
-            if not left_text or not right_text:
-                return False
-            if left_text == right_text:
-                return True
-            shorter, longer = sorted((left_text, right_text), key=len)
-            if len(shorter) / len(longer) < 0.82 or shorter not in longer:
-                return False
-            return re.findall(r"\d+(?:\.\d+)?%?", left_text) == re.findall(r"\d+(?:\.\d+)?%?", right_text)
+            # A shared citation does not make a narrower claim, a negation,
+            # or a differently punctuated number equivalent.
+            left_text = str(left.get("atomic_claim", "")).strip().removesuffix("。").strip()
+            right_text = str(right.get("atomic_claim", "")).strip().removesuffix("。").strip()
+            return bool(left_text) and left_text == right_text
 
         for claim in claim_items:
             matching = next((items for items in groups if same_deterministic_claim(items[0], claim)), None)
@@ -1780,10 +1411,15 @@ class WorkflowService:
         standard = [item for item in representatives if item not in strong]
         routes = []
 
-        def normalize_verification(value, batch_items, batch_ids):
+        def normalize_verification(value, batch_items, batch_ids, shown_evidence_ids):
             claims_by_id = {item["claim_id"]: item for item in batch_items}
             allowed = set(evidence_ids)
-            for result in value.get("results", []):
+            for index, result in enumerate(value.get("results", [])):
+                claim = claims_by_id.get(result.get("claim_id"))
+                if claim is not None:
+                    # Check the complete reported support set before removing invalid IDs.
+                    result = self.enforce_current_citation(result, claim, shown_evidence_ids)
+                    value["results"][index] = result
                 result["valid_evidence_ids"] = [
                     item for item in result.get("valid_evidence_ids", []) if item in allowed
                 ]
@@ -1822,17 +1458,22 @@ class WorkflowService:
                     cited_source_ids = {evidence_by_id[evidence_id].get("source_id") for evidence_id in cited_ids if evidence_id in evidence_by_id}
                     cited_ids.update(evidence_id for evidence_id, evidence in evidence_by_id.items() if evidence.get("source_id") in cited_source_ids)
                 batch_evidence = [evidence_by_id[evidence_id] for evidence_id in cited_ids if evidence_id in evidence_by_id]
+                shown_evidence_ids = {item["evidence_id"] for item in batch_evidence}
                 source_ids = {item.get("source_id") for item in batch_evidence}
                 batch_sources = [source_by_id[source_id] for source_id in source_ids if source_id in source_by_id]
                 output_limit = self._verification_output_limit(batch_items, evidence_by_id, upgrade)
                 partial, partial_usage, route = self.generate(
                     "P8", tier,
                     {"claims": {"claim_set_version": claims.get("claim_set_version", ""), "claims": batch_items, "extraction_notes": []}, "evidence_records": batch_evidence, "source_records": batch_sources, "output_contract": load_contract("P8")},
-                    lambda value, ids=batch_ids, items=batch_items: normalize_verification(value, items, ids),
+                    lambda value, items=batch_items, ids=batch_ids, shown=shown_evidence_ids:
+                        normalize_verification(value, items, ids, shown),
                     upgrade=upgrade, max_tokens=output_limit, max_attempts=3, request_timeout=90,
                 )
                 claims_by_id = {item["claim_id"]: item for item in batch_items}
-                partial["results"] = [self.enforce_current_citation(result, claims_by_id[result["claim_id"]]) for result in partial["results"]]
+                partial["results"] = [
+                    self.enforce_current_citation(result, claims_by_id[result["claim_id"]], shown_evidence_ids)
+                    for result in partial["results"]
+                ]
                 representative_results.extend(partial["results"])
                 add_usage(usage, partial_usage)
                 routes.append({"class": label, "model": route["model"], "claims": len(batch_items), "evidence": len(batch_evidence), "max_output_tokens": output_limit})
