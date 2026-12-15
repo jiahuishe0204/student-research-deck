@@ -51,9 +51,14 @@ function home({url = remote, health, storage = {}, intercept = () => null} = {})
   };
   const requests = [];
   const timers = new Map();
+  let authChannelListener;
+  class MockBroadcastChannel {
+    addEventListener(type, listener) { if(type === 'message') authChannelListener = listener; }
+    postMessage() {}
+  }
   const context = vm.createContext({
     document: {querySelector: get, querySelectorAll: () => [], addEventListener() {}},
-    location: new URL(url), sessionStorage, AbortController, console,
+    location: new URL(url), sessionStorage, AbortController, console, BroadcastChannel: MockBroadcastChannel,
     setTimeout(fn, delay) { timers.set(delay, fn); return delay; },
     clearTimeout: delay => timers.delete(delay),
     fetch: async (route, options = {}) => {
@@ -81,6 +86,7 @@ function home({url = remote, health, storage = {}, intercept = () => null} = {})
   }
   return {
     get, submit, context, state, requests, timers, fire,
+    broadcastVerified: () => authChannelListener({data: {type: 'verified', csrf_token: 'other-tab-csrf'}}),
     postRoutes: () => requests.filter(item => item.method === 'POST').map(item => item.route),
     // Model native activation: a disabled submit button blocks both click and implicit Enter.
     activate: () => !submit.disabled && fire('#intent-form', 'submit'),
@@ -265,6 +271,10 @@ test('task creation 401 preserves the draft and does not claim the login is vali
   assert.match(app.get('#auth-status').textContent, /登录校验需重新验证/);
   assert.doesNotMatch(app.get('#auth-status').textContent, /登录仍有效/);
   assert.equal(app.state.get(topicKey), '新调研主题');
+  assert.equal(app.submit.disabled, false);
+  assert.equal(app.submit.hidden, false);
+  assert.equal(app.get('#intent-result').hidden, false);
+  assert.equal(app.get('#confirm').disabled, false);
   assert.deepEqual(app.postRoutes(), ['/api/intent', '/tasks']);
 });
 
@@ -294,3 +304,45 @@ test('restored failed task keeps verification visible after a successful progres
   await app.fire('#resume-task');
   assert.deepEqual(app.postRoutes(), ['/auth/otp/request', '/auth/otp/verify', '/tasks/' + taskId + '/retry']);
 });
+
+for (const method of ['otp', 'broadcast']) {
+  test('progress 401 recovers by read-only polling after ' + method + ' verification', async () => {
+    let reads = 0;
+    const app = home({
+      storage: {[taskKey]: taskId, research_csrf_token: 'old'}, health: () => reply(gateway),
+      intercept: route => {
+        if (!route.endsWith('/progress')) return null;
+        reads += 1;
+        return reads === 2
+          ? reply({code: 'session_invalid', message: '需要验证'}, 401)
+          : reply({data: {status: 'failed', current_stage: 'P3'}});
+      },
+    });
+    await settled();
+    assert.equal(reads, 1);
+    // Trigger the same read-only polling path used during task monitoring.
+    await app.fire('#resume-task');
+    // The resume button posts, then starts polling. Account for that explicit user action.
+    await settled();
+    assert.equal(reads, 2);
+    assert.equal(app.get('#production-auth').hidden, false);
+    assert.equal(app.get('#production-auth').classList.values.has('verified'), false);
+    assert.equal(app.state.has('research_csrf_token'), false);
+    assert.equal(app.state.get(taskKey), taskId);
+    const postsBefore = app.postRoutes();
+    if (method === 'otp') {
+      app.get('#auth-email').value = 'reader@example.test';
+      await app.fire('#request-code');
+      app.get('#auth-code').value = '123456';
+      await app.fire('#verify-code');
+    } else {
+      app.broadcastVerified();
+    }
+    await settled();
+    assert.equal(reads, 3);
+    assert.deepEqual(app.postRoutes(), method === 'otp'
+      ? [...postsBefore, '/auth/otp/request', '/auth/otp/verify'] : postsBefore);
+    assert.equal(app.get('#resume-task').hidden, false);
+    assert.equal(app.state.get(taskKey), taskId);
+  });
+}

@@ -113,6 +113,9 @@ async function pollProductionTask({untilIntent=false}={}){
       await wait(5000);
     }
     throw new Error('任务仍在运行，请稍后刷新页面查看');
+  }catch(exc){
+    if(showExpiredProductionSession(exc,'poll'))return;
+    throw exc;
   }finally{productionPolling=false;}
 }
 async function restoreRecentProductionTask(){
@@ -197,15 +200,7 @@ function restoreProductionSession(){
     $('#production-auth').hidden=false;
     $('#auth-status').textContent='验证任务所属邮箱后，继续这个已保存的任务。';
   }
-  pollProductionTask().catch(exc=>{
-    if(/登录会话已失效|会话不存在/.test(exc.message)){
-      $('#production-auth').hidden=false;
-      $('#auth-status').textContent='请验证任务所属邮箱，以恢复已保存任务的进度。';
-      error.textContent='';
-    }else{
-      error.textContent=exc.message;
-    }
-  });
+  pollProductionTask().catch(exc=>{error.textContent=exc.message;});
 }
 async function loadProductionIntent(){
   const response=await productionRequest('/api/intent',{method:'POST',body:{topic:currentTopic,tier:currentTier}});
@@ -316,10 +311,12 @@ $('#verify-code').addEventListener('click',async event=>{
     $('#production-auth').classList.add('verified');status.textContent='邮箱验证成功。正在根据你的主题建立研究方向…';
   }catch(exc){status.textContent=loginFailureMessage(exc);setBusy(button,false,'确认登录');return;}
   if(productionSessionRecovery){
+    const action=productionRecoveryAction;
     productionSessionRecovery=false;
     setBusy(button,true,'已验证邮箱');
     status.textContent='邮箱已验证。请手动继续已保存的任务或主题草稿。';
-    if(productionRecoveryAction==='retry')$('#resume-task').hidden=false;
+    if(action==='retry')$('#resume-task').hidden=false;
+    if(action==='poll')pollProductionTask().catch(exc=>{error.textContent=exc.message;});
     return;
   }
   try{if(productionConfirmedClarification!==null)await startProductionTask();else if(currentTopic&&!currentIntentTicket)await loadProductionIntent();else if(currentTaskId)pollProductionTask().catch(exc=>{error.textContent=exc.message;});}
@@ -565,10 +562,12 @@ productionAuthChannel?.addEventListener('message',event=>{
   sessionStorage.setItem(csrfKey,token);
   if(runtimeMode!=='production')return;
   if(productionSessionRecovery){
+    const action=productionRecoveryAction;
     productionSessionRecovery=false;
     $('#production-auth').hidden=false;$('#production-auth').classList.add('verified');
     $('#auth-status').textContent='邮箱已验证。请手动继续已保存的任务或主题草稿。';
-    if(productionRecoveryAction==='retry')$('#resume-task').hidden=false;
+    if(action==='retry')$('#resume-task').hidden=false;
+    if(action==='poll')pollProductionTask().catch(exc=>{error.textContent=exc.message;});
     return;
   }
   const draft=sessionStorage.getItem(pendingTopicKey)||'';
