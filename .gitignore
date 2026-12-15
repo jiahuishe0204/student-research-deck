@@ -16,3 +16,6 @@ artifacts/claim-bound-pilot/
 artifacts/fresh-boundary-run/
 artifacts/narrative-bound-pilot/
 artifacts/narrative-loop/
+
+# Local recovery bundles are retained outside release commits.
+artifacts/local-backups/
