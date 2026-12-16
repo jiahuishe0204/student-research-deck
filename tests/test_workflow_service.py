@@ -385,6 +385,8 @@ class WorkflowServiceTests(unittest.TestCase):
         self.assertEqual(captured["P2B"]["runtime_config"]["source_limit"], 24)
         self.assertEqual(captured["P2A"]["output_contract"]["type"], "object")
         self.assertIn("questions", captured["P2B"]["output_contract"]["required"])
+        self.assertEqual(captured["P2B"]["output_contract"]["properties"]["search_concepts"]["required"], ["core_terms"])
+        self.assertEqual(captured["P2B"]["output_contract"]["properties"]["search_concepts"]["properties"]["core_terms"]["maxItems"], 2)
         self.assertEqual(captured["P2B"]["research_architecture"]["overall_story"], "story")
 
     def test_plan_lists_mcp_patents_and_keeps_patsnap_literature_separate(self):

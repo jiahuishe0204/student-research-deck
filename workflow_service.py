@@ -453,6 +453,13 @@ class WorkflowService:
             # fail merely because the reasoning/output split varies.
             max_tokens=4200, max_attempts=2,
         )
+        blueprint_contract = copy.deepcopy(load_contract("P2B"))
+        search_contract = blueprint_contract.setdefault("properties", {}).setdefault("search_concepts", {})
+        search_contract["required"] = ["core_terms"]
+        search_contract["properties"] = {
+            "core_terms": {"type": "array", "minItems": 1, "maxItems": 2,
+                            "items": {"type": "string", "minLength": 3, "maxLength": 100}},
+        }
         blueprint, blueprint_usage, _ = self.generate(
             "P2B", tier, {
                 "intent": planning_intent,
@@ -461,7 +468,7 @@ class WorkflowService:
                 + (["智慧芽 MCP 专利"] if os.environ.get("PATSNAP_MCP_API_KEY", "").strip() else ["EPO OPS"])
                 + (["Patsnap"] if os.environ.get("PATSNAP_API_KEY", "").strip() else []) + ["official"],
                 "runtime_config": {"source_limit": 24 if tier == "deep" else 19, "language": "zh-CN"},
-                "output_contract": load_contract("P2B"),
+                "output_contract": blueprint_contract,
             }, validate_blueprint_output,
             # Reasoning tokens share the response cap with the JSON body. The
             # previous 4400-token cap truncated two paid Pro responses here.

@@ -86,6 +86,7 @@ class SupplementIntegrationTests(unittest.TestCase):
         initial = plan_search_queries(plan, TOPIC)
         extra = plan_supplemental_queries(plan, TOPIC, initial)
         self.assertTrue(initial)
+        self.assertEqual(initial[0], '"heart valve"')
         self.assertTrue(all('"heart valve"' in query for query in initial + extra))
         self.assertFalse(any(query == "calcification assay" for query in initial + extra))
 

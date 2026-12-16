@@ -36,8 +36,10 @@ def validate_core_terms(search_concepts, *, required=False):
     for item in raw:
         if not isinstance(item, str) or not 3 <= len(item.strip()) <= 100:
             raise ValueError("core_terms必须是简短英文短语")
+        if any(ord(char) < 32 for char in item):
+            raise ValueError("core_terms不能包含控制字符")
         phrase = " ".join(item.split())
-        if any(ord(char) < 32 for char in phrase) or not re.search(r"[A-Za-z]{3}", phrase):
+        if not re.search(r"[A-Za-z]{3}", phrase):
             raise ValueError("core_terms必须是英文研究锚点")
         if re.search(r"\b(?:AND|OR|NOT)\b|[()]{1,2}", phrase, re.I):
             raise ValueError("core_terms不能是长布尔检索式")
@@ -64,6 +66,8 @@ def plan_search_queries(plan, fallback, *, supplement=False, limit=6):
                 detail = phrases[1] if supplement and len(phrases) > 1 else phrases[0]
                 queries.append('"%s" AND "%s" AND (%s)' % (core[0], core[1], detail))
     elif len(core) == 1:
+        if not supplement:
+            queries.append('"%s"' % core[0])
         for name, terms in groups.items():
             if name in ("core_terms", "patsnap_terms"):
                 continue
