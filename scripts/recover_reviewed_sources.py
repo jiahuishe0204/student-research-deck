@@ -64,10 +64,11 @@ def _read_dsn(*, from_stdin=False, from_prompt=False):
             raise ValueError("隐藏提示输入不能与专用环境变量同时提供")
         if not sys.stdin.isatty():
             raise ValueError("隐藏提示输入需要交互式终端")
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", getpass.GetPassWarning)
-            dsn = getpass.getpass("Neon DSN: ")
-        if any(issubclass(item.category, getpass.GetPassWarning) for item in caught):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                dsn = getpass.getpass("Neon DSN: ")
+        except getpass.GetPassWarning:
             raise ValueError("隐藏提示无法保证无回显，已拒绝输入")
     else:
         dsn = environment_value

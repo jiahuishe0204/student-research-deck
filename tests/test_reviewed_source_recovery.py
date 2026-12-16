@@ -10,7 +10,7 @@ import tempfile
 from threading import Lock
 import unittest
 import warnings
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from production_task_queue import (
     FreeEntitlementUnavailable,
@@ -345,15 +345,17 @@ class RecoverReviewedSourcesCLITests(unittest.TestCase):
 
     def test_prompt_rejects_getpass_warning_instead_of_fallback(self):
         secret = "postgresql://nobody:warning-secret@invalid.example/db"
+        fallback_input = Mock(return_value=secret)
 
         def warning_prompt(_):
             warnings.warn("echo may be visible", getpass.GetPassWarning)
-            return secret
+            return fallback_input()
 
         with patch.dict(os.environ, {}, clear=True), patch.object(cli.sys.stdin, "isatty", return_value=True), \
                 patch.object(cli.getpass, "getpass", side_effect=warning_prompt):
             with self.assertRaisesRegex(ValueError, "无回显"):
                 cli._read_dsn(from_prompt=True)
+        fallback_input.assert_not_called()
 
     def test_prompt_rejects_environment_source_conflict(self):
         secret = "postgresql://nobody:env-secret@invalid.example/db"
