@@ -7,7 +7,7 @@ import json
 import re
 import uuid
 
-from research_sources import _query_key, plan_search_queries
+from research_sources import _query_has_anchor, _query_key, _reviewed_query_contract, plan_search_queries
 from workflow_validation import validate_intent
 
 
@@ -45,21 +45,6 @@ def _valid_recovery_task_id(value):
     return isinstance(value, str) and re.fullmatch(r"TASK-[a-f0-9]{12}", value) is not None
 
 
-def _review_terms(value, *, maximum, max_length):
-    return (isinstance(value, list) and 1 <= len(value) <= maximum
-            and all(isinstance(term, str) and term == term.strip()
-                    and 3 <= len(term) <= max_length and all(" " <= char <= "~" for char in term)
-                    and re.search(r"[A-Za-z]{3}", term) and not term.lower().startswith("patsnap:")
-                    for term in value)
-            and len({_query_key(term) for term in value}) == len(value))
-
-
-def _has_reviewed_anchor(query, anchors):
-    query_key = _query_key(query)
-    return any(re.search(r"(?<![a-z])" + re.escape(_query_key(anchor)) + r"(?![a-z])", query_key)
-               for anchor in anchors)
-
-
 def _validate_source_review(review):
     fields = {"version", "task_id", "plan_sha256", "checkpoint", "anchors", "queries", "reason"}
     if not isinstance(review, dict) or review.keys() != fields:
@@ -86,14 +71,7 @@ def _validate_source_review(review):
     reason = review["reason"]
     if not isinstance(reason, str) or not reason.strip() or len(reason) > 300 or not reason.isprintable():
         raise ValueError("来源补检审阅原因无效")
-    if not _review_terms(review["anchors"], maximum=2, max_length=100) or any(
-        re.search(r"\b(?:AND|OR|NOT)\b|[\"()\[\]:]", anchor, re.I) for anchor in review["anchors"]
-    ):
-        raise ValueError("来源补检主题锚无效")
-    if not _review_terms(review["queries"], maximum=2, max_length=240) or not all(
-        _has_reviewed_anchor(query, review["anchors"]) for query in review["queries"]
-    ):
-        raise ValueError("补检查询须为一至两条包含审阅主题锚的英文检索式")
+    return _reviewed_query_contract(review)
 
 
 def _query_history(search, *, required=True):
@@ -128,7 +106,7 @@ def _reviewed_search_history(retrieval, original_payload, original_data, payload
     initial = _query_history(retrieval)
     first_extra = _executed_supplement_queries(original_payload, original_data, required=False)
     recovery_extra = _executed_supplement_queries(payload, data)
-    if not any(not _has_reviewed_anchor(query, anchors) for query in recovery_extra
+    if not any(not _query_has_anchor(query, anchors) for query in recovery_extra
                if not _query_key(query).startswith("patsnap:")):
         raise TaskNotRetryable("检查点未记录第一轮旧检索器缺少主题锚的公开补检")
     confirmed = {_query_key(query) for query in initial + first_extra + recovery_extra}
@@ -443,7 +421,7 @@ class PostgresTaskQueue:
 
     def reviewed_source_recovery(self, review, *, apply=False, expected_preview_sha256=None):
         """Preview or enqueue one operator-reviewed correction of a legacy P3 retry."""
-        _validate_source_review(review)
+        anchors, reviewed_queries = _validate_source_review(review)
         if (apply and not _valid_digest(expected_preview_sha256)
                 or not apply and expected_preview_sha256 is not None):
             raise ValueError("只有应用补检修复时才必须提供预检指纹")
@@ -487,9 +465,11 @@ class PostgresTaskQueue:
             if cursor.fetchone()[0]:
                 raise TaskNotRetryable("任务已进入 P4，不能修复旧来源补检")
 
-            payload, data, previous_queries, uncertain = self._reviewed_source_checkpoint(cursor, review, topic, tier)
+            payload, data, previous_queries, uncertain = self._reviewed_source_checkpoint(
+                cursor, review, topic, tier, anchors,
+            )
             prior_keys = {_query_key(query) for query in previous_queries}
-            if any(_query_key(query) in prior_keys for query in review["queries"]):
+            if any(_query_key(query) in prior_keys for query in reviewed_queries):
                 raise TaskNotRetryable("审阅查询已执行，请重新审阅未执行查询")
             entitlement = self._retry_entitlement_mode(cursor, user_id, task_id, tier, lock=apply)
             if entitlement == "no_entitlement_record":
@@ -498,7 +478,7 @@ class PostgresTaskQueue:
                 "task_id": task_id, "job_key": _REVIEWED_SOURCE_RECOVERY_KEY,
                 "checkpoint_job_id": review["checkpoint"]["job_id"],
                 "review_sha256": review_sha256, "entitlement_mode": entitlement,
-                "previous_queries": previous_queries, "queries": review["queries"],
+                "previous_queries": previous_queries, "queries": reviewed_queries,
                 "uncertain_queries": uncertain,
             }
             preview_sha256 = source_snapshot_sha256(preview)
@@ -561,7 +541,7 @@ class PostgresTaskQueue:
         )
         return {row[1]: row for row in cursor.fetchall()}
 
-    def _reviewed_source_checkpoint(self, cursor, review, topic, tier):
+    def _reviewed_source_checkpoint(self, cursor, review, topic, tier, anchors):
         jobs = self._source_review_jobs(cursor, review["task_id"])
         latest = next((row for key, row in jobs.items() if key.startswith("P3:screen")), None)
         checkpoint = review["checkpoint"]
@@ -595,7 +575,7 @@ class PostgresTaskQueue:
                 or not isinstance(data.get("sources"), list)):
             raise TaskNotRetryable("检查点缺少明确失败的来源质量结果或候选来源")
         history, uncertain = _reviewed_search_history(
-            retrieval[4]["data"], original[3], original[4]["data"], payload, data, review["anchors"],
+            retrieval[4]["data"], original[3], original[4]["data"], payload, data, anchors,
         )
         return payload, data, history, uncertain
 

@@ -4,17 +4,19 @@ import unittest
 from copy import deepcopy
 import json
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from production_orchestrator import advance
+from production_task_queue import PostgresTaskQueue
 from production_task_worker import _dispatch, _stage_result
 from research_pipeline import search_and_screen_sources
 from research_sources import (
-    merge_search_results, merge_source_records, plan_search_queries,
+    assess_source_quality, merge_search_results, merge_source_records, plan_search_queries,
     plan_supplemental_queries, screen_sources_with_quality,
 )
 from scf_transition import plan_next_stage
 from test_production_orchestrator import Queue
+from test_reviewed_source_recovery import Connection, Database, FIX_KEY, REVIEWED_QUERIES, TASK
 
 
 TOPIC = "用数字图像测量单片植物叶面积的准确性"
@@ -221,6 +223,103 @@ class SupplementIntegrationTests(unittest.TestCase):
 
     def test_seven_sources_cannot_start_p4(self):
         self.check_candidate(7)
+
+    def test_trusted_reviewed_recovery_does_not_advance_seven_usable_sources(self):
+        self.check_reviewed_recovery(7)
+
+    def test_trusted_reviewed_recovery_carries_eight_sources_into_p4_and_p5(self):
+        self.check_reviewed_recovery(8)
+
+    def check_reviewed_recovery(self, usable_count):
+        legacy_plan = {
+            "search_concepts": {
+                "m1": ["leaf area measurement", "leaf area morphology"],
+                "m2": ["leaf surface image acquisition", "leaf imaging calibration"],
+                "m3": ["digital image segmentation", "image threshold calibration"],
+                "m4": ["area evaluation repeatability", "pixel scale method"],
+                "m5": ["leaf area reference methods", "measurement error propagation"],
+            },
+            "questions": PLAN["questions"],
+        }
+        initial_queries = [group[0] for group in legacy_plan["search_concepts"].values()]
+        initial_queries.append("Patsnap: leaf area measurement")
+        first_extras = ["leaf area morphology", "leaf imaging calibration"]
+        recovery_extras = ["image threshold calibration", "pixel scale method"]
+        db = Database(plan=legacy_plan, initial_queries=initial_queries,
+                      first_extras=first_extras, recovery_extras=recovery_extras)
+        first = {**record(1), "source": "Crossref", "doi": "10.0000/reviewed-leaf-fixture"}
+        candidates = merge_source_records([first, *(record(n) for n in range(2, 5))])
+        screening, _ = ScreeningModel().screen_sources(db.task[1], legacy_plan, candidates, "fast")
+        screening["quality_gate"] = assess_source_quality(legacy_plan, candidates, screening, "fast")
+        self.assertEqual(screening["quality_gate"]["usable_count"], 4)
+        self.assertFalse(screening["quality_gate"]["passed"])
+        db.recovery[4]["data"].update(screening=screening, sources=candidates)
+
+        review = db.review()
+        preview = PostgresTaskQueue(Connection(db)).reviewed_source_recovery(review)
+        submitted = PostgresTaskQueue(Connection(db)).reviewed_source_recovery(
+            review, apply=True, expected_preview_sha256=preview["preview_sha256"],
+        )
+        payload = db.jobs[FIX_KEY][2]
+        self.assertEqual(payload["source_query_review"]["queries"], REVIEWED_QUERIES)
+        self.assertEqual(payload["source_query_review"]["preview_sha256"], submitted["preview_sha256"])
+        self.assertEqual(payload["search"]["queries"], initial_queries + first_extras + recovery_extras)
+        job = {"task_id": TASK, "job_key": FIX_KEY, "stage": "P3", "payload": payload}
+        duplicate = {**first, "source": "PubMed", "source_id": "PMID:900001", "pmid": "900001"}
+        workflow = ScreeningModel()
+        with patch.dict("os.environ", {"PATSNAP_API_KEY": "test-fixture"}), \
+             patch("retrieval.search_pubmed", side_effect=[
+                 [duplicate, record(5)], [record(n) for n in range(6, usable_count + 1)],
+             ]) as pubmed, \
+             patch("retrieval.search_europe_pmc", return_value=[]) as europe_pmc, \
+             patch("retrieval.search_crossref", return_value=[]) as crossref, \
+             patch("retrieval.search_patsnap_literature") as provider_patsnap, \
+             patch("research_sources.search_patsnap_literature") as supplemental_patsnap, \
+             patch("research_sources.search_europe_pmc") as enrichment:
+            result = _stage_result(_dispatch(workflow, job, Path(".")))
+        expected_calls = [call(query, 4) for query in REVIEWED_QUERIES]
+        for provider in (pubmed, europe_pmc, crossref):
+            self.assertEqual(provider.call_args_list, expected_calls)
+        for unused in (provider_patsnap, supplemental_patsnap, enrichment):
+            unused.assert_not_called()
+        self.assertEqual(workflow.batches, [[f"FIXTURE-{n}" for n in range(5, usable_count + 1)]])
+        self.assertEqual(result["data"]["retrieval"]["queries"], payload["search"]["queries"] + REVIEWED_QUERIES)
+        final_sources = result["data"]["sources"]
+        final_ids = {item["source_id"] for item in final_sources}
+        self.assertEqual(final_ids, {f"FIXTURE-{n}" for n in range(1, usable_count + 1)})
+        self.assertEqual(result["data"]["screening"]["quality_gate"]["usable_count"], usable_count)
+
+        queue = Queue()
+        if usable_count == 7:
+            self.assertFalse(result["data"]["screening"]["quality_gate"]["passed"])
+            with self.assertRaisesRegex(RuntimeError, "来源质量门未通过"):
+                advance(queue, job, result, root=Path("."))
+            self.assertEqual(queue.enqueued, [])
+            return
+        self.assertTrue(result["data"]["screening"]["quality_gate"]["passed"])
+        self.assertEqual(advance(queue, job, result, root=Path(".")), "P4")
+        self.assertEqual({entry["payload"]["source_record"]["source_id"] for entry in queue.enqueued}, final_ids)
+        queue.jobs = {
+            "P1": [{"status": "succeeded", "result": {"data": payload["intent"]}}],
+            "P2": [{"status": "succeeded", "result": {"data": legacy_plan}}],
+            "P3": [
+                {"job_key": "P3:screen", "status": "succeeded", "result": db.original[4]},
+                {"job_key": "P3:screen:supplement:1", "status": "succeeded", "result": db.recovery[4]},
+                {**job, "status": "succeeded", "result": result},
+            ],
+            "P4": [
+                {**entry, "status": "succeeded", "result": {"data": {
+                    "source_id": entry["payload"]["source_record"]["source_id"],
+                    "evidence_records": [{"evidence_id": f"EV-{n}",
+                                          "source_id": entry["payload"]["source_record"]["source_id"]}],
+                }}}
+                for n, entry in enumerate(queue.enqueued, 1)
+            ],
+        }
+        self.assertEqual(advance(queue, queue.enqueued[-1], {"data": {}}, root=Path(".")), "P5")
+        next_payload = queue.enqueued[-1]["payload"]
+        self.assertEqual(next_payload["sources"], final_sources)
+        self.assertEqual({item["source_id"] for item in next_payload["evidence"]}, final_ids)
 
     def test_new_open_source_can_repair_a_full_fast_selection(self):
         initial = merge_source_records([record(n) for n in range(2, 10)])

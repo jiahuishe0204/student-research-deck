@@ -107,6 +107,12 @@ def _query_key(query):
     return " ".join(query.casefold().split())
 
 
+def _query_has_anchor(query, anchors):
+    key = _query_key(query)
+    return any(re.search(r"(?<![a-z])" + re.escape(_query_key(anchor)) + r"(?![a-z])", key)
+               for anchor in anchors)
+
+
 def _reviewed_anchor_phrases(reviewed_anchors):
     if not isinstance(reviewed_anchors, (list, tuple)):
         return []
@@ -124,23 +130,34 @@ def _reviewed_query_contract(source_query_review):
         raise ValueError("审核检索约束必须是对象")
     if "version" in source_query_review and (type(source_query_review["version"]) is not int or source_query_review["version"] != 1):
         raise ValueError("审核检索约束版本无效")
-    anchors = _reviewed_anchor_phrases(source_query_review.get("anchors"))
+    raw_anchors = source_query_review.get("anchors")
     raw_queries = source_query_review.get("queries")
-    if not anchors or not isinstance(raw_queries, list) or not 1 <= len(raw_queries) <= 2:
-        raise ValueError("审核检索约束必须包含1—2个英文锚点匹配查询")
+    if not isinstance(raw_anchors, list) or not 1 <= len(raw_anchors) <= 2:
+        raise ValueError("审核检索约束必须包含一至两个英文主题锚")
+    if any(not isinstance(anchor, str) or not anchor.isascii() or not anchor.isprintable()
+           or re.search(r"\b(?:AND|OR|NOT)\b|[\"()\[\]:]", anchor, re.I)
+           for anchor in raw_anchors):
+        raise ValueError("审核检索主题锚必须是无检索操作符的英文短语")
+    anchors = _reviewed_anchor_phrases(raw_anchors)
+    if len({_query_key(anchor) for anchor in anchors}) != len(raw_anchors):
+        raise ValueError("审核检索主题锚不得无效或重复")
+    if not isinstance(raw_queries, list) or not 1 <= len(raw_queries) <= 2:
+        raise ValueError("审核检索必须提供一至两条英文检索式")
     queries = []
     for raw in raw_queries:
         if not isinstance(raw, str) or not 3 <= len(raw.strip()) <= 240:
             raise ValueError("审核检索式长度无效")
-        if any(ord(char) < 32 for char in raw):
-            raise ValueError("审核检索式不能包含控制字符")
+        if not raw.isascii() or not raw.isprintable():
+            raise ValueError("审核检索式必须使用可打印的英文字符")
         query = " ".join(raw.split())
-        if not re.search(r"[A-Za-z]{3}", query):
+        if not re.search(r"[A-Za-z]{3}", query) or _query_key(query).startswith("patsnap:"):
             raise ValueError("审核检索式必须包含英文词")
-        if not any(re.search(r"(?<![A-Za-z])" + r"\s+".join(map(re.escape, anchor.split())) + r"(?![A-Za-z])", query, re.I) for anchor in anchors):
-            raise ValueError("审核检索式必须逐词匹配至少一个审核锚点")
+        if not _query_has_anchor(query, anchors):
+            raise ValueError("审核检索式必须逐词匹配至少一个审核主题锚")
         queries.append(query)
-    return anchors, list(dict.fromkeys(queries))
+    if len({_query_key(query) for query in queries}) != len(queries):
+        raise ValueError("审核检索式不得重复")
+    return anchors, queries
 
 
 def plan_supplemental_queries(plan, topic, previous_queries, *, reviewed_anchors=None, reviewed_queries=None):
@@ -168,7 +185,7 @@ def plan_supplemental_queries(plan, topic, previous_queries, *, reviewed_anchors
     queries = []
     candidates = broadened + alternate if len(core) < 2 else alternate[:1] + broadened + alternate[1:]
     for query in candidates:
-        if anchors and not any(re.search(r"(?<![A-Za-z])" + r"\s+".join(map(re.escape, anchor.split())) + r"(?![A-Za-z])", query, re.I) for anchor in anchors):
+        if not _query_has_anchor(query, anchors):
             continue
         key = _query_key(query)
         if key not in used:

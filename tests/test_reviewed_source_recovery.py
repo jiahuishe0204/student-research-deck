@@ -40,32 +40,37 @@ def checked_job(job_id, key, payload, result, *, transition_error=None):
 class Database:
     """Exercise queued state and transaction ownership without a live DB."""
 
-    def __init__(self):
+    def __init__(self, *, plan=PLAN, initial_queries=INITIAL_QUERIES,
+                 first_extras=FIRST_EXTRAS, recovery_extras=RECOVERY_EXTRAS):
         self.lock = Lock()
         self.task = (OWNER, "叶面积图像测量", "fast", "failed", "P3")
         self.jobs = {}
         self.p4_exists = False
         self.entitlement = ("available", None)
-        p3_payload = {"topic": self.task[1], "tier": "fast", "plan": deepcopy(PLAN), "mode": "screen",
-                      "search": {"queries": INITIAL_QUERIES, "errors": []}}
+        self.plan = deepcopy(plan)
+        self.initial_queries = list(initial_queries)
+        first_round_history = self.initial_queries + first_extras
+        p3_payload = {"topic": self.task[1], "tier": "fast", "plan": deepcopy(self.plan), "mode": "screen",
+                      "intent": {"normalized_topic": self.task[1]},
+                      "search": {"queries": self.initial_queries, "errors": []}}
         self.original = checked_job(INITIAL_SCREEN, "P3:screen", p3_payload, {
-            "data": {"retrieval": {"queries": ["previous"] + FIRST_EXTRAS}},
+            "data": {"retrieval": {"queries": ["previous"] + first_extras}},
         })
         recovered_payload = {
             **p3_payload, "source_recovery_round": 1, "source_checkpoint_job_id": INITIAL_SCREEN,
-            "search": {"queries": INITIAL_QUERIES + FIRST_EXTRAS, "errors": []},
+            "search": {"queries": first_round_history, "errors": []},
         }
         self.recovery = checked_job(FAILED_RECOVERY, FIRST_KEY, recovered_payload, {
             "data": {
                 "sources": SOURCES,
                 "screening": {"quality_gate": {"passed": False, "usable_count": 4}, "decisions": []},
-                "retrieval": {"queries": INITIAL_QUERIES + FIRST_EXTRAS + RECOVERY_EXTRAS},
+                "retrieval": {"queries": first_round_history + recovery_extras},
             },
         }, transition_error="来源质量门未通过")
 
     def review(self):
         return {
-            "version": 1, "task_id": TASK, "plan_sha256": source_snapshot_sha256(PLAN),
+            "version": 1, "task_id": TASK, "plan_sha256": source_snapshot_sha256(self.plan),
             "checkpoint": {
                 "job_id": FAILED_RECOVERY, "job_key": FIRST_KEY,
                 "payload_sha256": source_snapshot_sha256(self.recovery[3]),
@@ -81,8 +86,8 @@ class Database:
             for key, (job_id, status, payload) in self.jobs.items()
         ]
         return inserted + [self.recovery, self.original,
-                checked_job("initial", "P3:retrieve", {}, {"data": {"queries": INITIAL_QUERIES}}),
-                checked_job("plan", "P2", {}, {"data": deepcopy(PLAN)})]
+                checked_job("initial", "P3:retrieve", {}, {"data": {"queries": self.initial_queries}}),
+                checked_job("plan", "P2", {}, {"data": deepcopy(self.plan)})]
 
 
 class Connection:
