@@ -1,6 +1,7 @@
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import getpass
 import io
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import tempfile
 from threading import Lock
 import unittest
+import warnings
 from unittest.mock import patch
 
 from production_task_queue import (
@@ -327,6 +329,53 @@ class ReviewedSourceRecoveryTests(unittest.TestCase):
 
 
 class RecoverReviewedSourcesCLITests(unittest.TestCase):
+    def test_prompt_reads_hidden_dsn(self):
+        secret = "postgresql://nobody:prompt-secret@invalid.example/db"
+        with patch.dict(os.environ, {}, clear=True), patch.object(cli.sys.stdin, "isatty", return_value=True), \
+                patch.object(cli.getpass, "getpass", return_value=secret) as prompt:
+            self.assertEqual(cli._read_dsn(from_prompt=True), secret)
+        prompt.assert_called_once_with("Neon DSN: ")
+
+    def test_prompt_rejects_non_tty_without_reading(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(cli.sys.stdin, "isatty", return_value=False), \
+                patch.object(cli.getpass, "getpass") as prompt:
+            with self.assertRaisesRegex(ValueError, "交互式终端"):
+                cli._read_dsn(from_prompt=True)
+        prompt.assert_not_called()
+
+    def test_prompt_rejects_getpass_warning_instead_of_fallback(self):
+        secret = "postgresql://nobody:warning-secret@invalid.example/db"
+
+        def warning_prompt(_):
+            warnings.warn("echo may be visible", getpass.GetPassWarning)
+            return secret
+
+        with patch.dict(os.environ, {}, clear=True), patch.object(cli.sys.stdin, "isatty", return_value=True), \
+                patch.object(cli.getpass, "getpass", side_effect=warning_prompt):
+            with self.assertRaisesRegex(ValueError, "无回显"):
+                cli._read_dsn(from_prompt=True)
+
+    def test_prompt_rejects_environment_source_conflict(self):
+        secret = "postgresql://nobody:env-secret@invalid.example/db"
+        with patch.dict(os.environ, {cli._DSN_ENV: secret}), patch.object(cli.getpass, "getpass") as prompt:
+            with self.assertRaisesRegex(ValueError, "环境变量"):
+                cli._read_dsn(from_prompt=True)
+        prompt.assert_not_called()
+
+    def test_cli_rejects_stdin_and_prompt_together(self):
+        with self.assertRaises(SystemExit) as result:
+            cli.main(["--inspect-task", TASK, "--dsn-stdin", "--dsn-prompt"])
+        self.assertEqual(result.exception.code, 2)
+
+    def test_existing_environment_and_stdin_sources_still_work(self):
+        env_secret = "postgresql://nobody:env-secret@invalid.example/db"
+        with patch.dict(os.environ, {cli._DSN_ENV: env_secret}):
+            self.assertEqual(cli._read_dsn(), env_secret)
+        stdin_secret = "postgresql://nobody:stdin-secret@invalid.example/db"
+        with patch.dict(os.environ, {}, clear=True), patch.object(cli.sys.stdin, "isatty", return_value=False), \
+                patch.object(cli.sys.stdin, "readline", return_value=stdin_secret + "\n"):
+            self.assertEqual(cli._read_dsn(from_stdin=True), stdin_secret)
+
     def test_connection_errors_omit_credentials_and_input(self):
         review = Database().review()
         with tempfile.TemporaryDirectory() as folder:

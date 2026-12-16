@@ -17,10 +17,16 @@ python -m scripts.recover_reviewed_sources --inspect-task "$REVIEWED_SOURCE_TASK
 
 哈希使用 `production_task_queue.source_snapshot_sha256`。JSON 对象键排序，UTF-8 保留原字符，分隔符无空格，数组顺序保持原样。
 
-从仓库根目录运行预检。连接串通过私密标准输入管道和 `--dsn-stdin` 提供，或者已在进程环境中注入 `RESEARCHDESK_RECOVERY_DATABASE_URL`。两种方式只用一种。运维人员已核实任务属于主理人不限次快速版时，可以显式传入 `--owner-unlimited-fast-user-id`。
+从仓库根目录运行预检。连接串可通过私密标准输入管道和 `--dsn-stdin` 提供，或在真实交互式终端用 `--dsn-prompt` 隐藏读取；也可以已在进程环境中注入 `RESEARCHDESK_RECOVERY_DATABASE_URL`。三种方式只能用一种。`--dsn-prompt` 在无 TTY 或无法保证无回显时会拒绝读取。运维人员已核实任务属于主理人不限次快速版时，可以显式传入 `--owner-unlimited-fast-user-id`。
 
 ```sh
 python -m scripts.recover_reviewed_sources --review /secure/path/review.json
+```
+
+若从 Safari 复制已遮罩的 Neon Connect DSN，应在终端提示中粘贴，不要把连接串放入命令参数：
+
+```sh
+python -m scripts.recover_reviewed_sources --review /secure/path/review.json --dsn-prompt
 ```
 
 核对输出中的任务、检查点、新旧查询和资格模式。`uncertain_queries` 表示只见于输入或继承的查询历史、没有对应实际检索结果新增记录的查询，同样避开重复。先确认正式 Worker 包能够读取 `source_query_review`，然后用同一审阅文件和预检哈希应用。

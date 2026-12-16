@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 from pathlib import Path
 import sys
 import uuid
+import warnings
 
 from production_task_queue import (
     FreeEntitlementUnavailable,
@@ -51,12 +53,22 @@ def _connect(dsn):
     return psycopg.connect(dsn, connect_timeout=8, application_name="researchdesk-reviewed-source-recovery")
 
 
-def _read_dsn(from_stdin):
+def _read_dsn(*, from_stdin=False, from_prompt=False):
     environment_value = os.environ.pop(_DSN_ENV, "")
     if from_stdin:
         if environment_value or sys.stdin.isatty():
             raise ValueError("仅从一个来源提供连接串，标准输入须通过私密管道")
         dsn = sys.stdin.readline(8193).strip()
+    elif from_prompt:
+        if environment_value:
+            raise ValueError("隐藏提示输入不能与专用环境变量同时提供")
+        if not sys.stdin.isatty():
+            raise ValueError("隐藏提示输入需要交互式终端")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", getpass.GetPassWarning)
+            dsn = getpass.getpass("Neon DSN: ")
+        if any(issubclass(item.category, getpass.GetPassWarning) for item in caught):
+            raise ValueError("隐藏提示无法保证无回显，已拒绝输入")
     else:
         dsn = environment_value
     if not dsn or len(dsn) > 8192 or any(char.isspace() for char in dsn):
@@ -69,7 +81,10 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--review", type=Path)
     mode.add_argument("--inspect-task")
-    parser.add_argument("--dsn-stdin", action="store_true")
+    dsn_source = parser.add_mutually_exclusive_group()
+    dsn_source.add_argument("--dsn-stdin", action="store_true")
+    dsn_source.add_argument("--dsn-prompt", action="store_true",
+                            help="Read the Neon DSN with terminal echo disabled.")
     parser.add_argument("--owner-unlimited-fast-user-id", type=uuid.UUID,
                         help="Only supply an operator-verified unlimited fast account ID.")
     parser.add_argument("--apply", action="store_true")
@@ -90,7 +105,7 @@ def main(argv=None):
             print("无法读取审阅文件或文件格式无效。", file=sys.stderr)
             return 2
     try:
-        dsn = _read_dsn(args.dsn_stdin)
+        dsn = _read_dsn(from_stdin=args.dsn_stdin, from_prompt=args.dsn_prompt)
     except (ValueError, OSError):
         print("无法从指定的私密输入读取数据库连接串。", file=sys.stderr)
         return 2
