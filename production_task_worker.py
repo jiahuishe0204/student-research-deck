@@ -11,7 +11,7 @@ from p9_reviewed_recovery import (
     assemble_reviewed_p9, has_review_config, load_review, review_audit, verify_reviewed_transition,
 )
 from production_orchestrator import advance, recover_p9_sources, retrieve_sources
-from research_sources import screen_sources_with_quality
+from research_sources import screen_sources_with_quality, validate_source_query_review
 from scf_stage_dispatch import dispatch_stage
 from source_catalog import citation_source
 
@@ -51,6 +51,10 @@ def _dispatch(workflow, job, root):
     if job["stage"] != "P3":
         return dispatch_stage(workflow, job["stage"], job["payload"])
     payload = job["payload"]
+    if payload.get("source_query_review") is not None:
+        if payload.get("mode") not in (None, "screen"):
+            raise ValueError("审核补搜约束只能用于P3筛选任务")
+        payload = {**payload, "source_query_review": validate_source_query_review(payload["source_query_review"])}
     if payload.get("mode") == "retrieve":
         return retrieve_sources(payload["topic"], payload["plan"], payload["tier"],
                                 root=Path(root)), {

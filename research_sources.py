@@ -160,6 +160,12 @@ def _reviewed_query_contract(source_query_review):
     return anchors, queries
 
 
+def validate_source_query_review(source_query_review):
+    """Validate the trusted offline/ops review envelope before provider calls."""
+    anchors, queries = _reviewed_query_contract(source_query_review)
+    return {"version": 1, "anchors": anchors, "queries": queries}
+
+
 def plan_supplemental_queries(plan, topic, previous_queries, *, reviewed_anchors=None, reviewed_queries=None):
     """Use at most two new queries and keep an anchor from the approved topic."""
     used = {_query_key(query) for query in previous_queries if isinstance(query, str)}

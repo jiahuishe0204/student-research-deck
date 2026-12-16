@@ -10,6 +10,7 @@ from research_sources import (
     plan_patsnap_queries,
     plan_search_queries,
     screen_sources_with_quality,
+    validate_source_query_review,
 )
 
 
@@ -42,6 +43,10 @@ def search_and_screen_sources(
         raise ValueError("检索版本无效")
     if not isinstance(previous_queries, (list, tuple)) or any(not isinstance(item, str) for item in previous_queries):
         raise ValueError("已有检索式必须是字符串列表")
+    if source_query_review is not None:
+        if candidate_records is None:
+            raise ValueError("审核补搜约束只能用于已有候选来源")
+        source_query_review = validate_source_query_review(source_query_review)
 
     search_fn = search_fn or search_all
     patsnap_search_fn = patsnap_search_fn or search_patsnap_literature

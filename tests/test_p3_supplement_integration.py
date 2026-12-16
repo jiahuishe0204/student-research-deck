@@ -136,6 +136,29 @@ class SupplementIntegrationTests(unittest.TestCase):
         search.assert_not_called()
         self.assertEqual(workflow.batches, [])
 
+    def test_pipeline_rejects_review_before_initial_provider_or_without_candidates(self):
+        review = {"version": 2, "anchors": ["heart valve"], "queries": ["heart valve assay"]}
+        with patch("research_pipeline.search_all") as search, patch("research_pipeline.search_patsnap_literature") as patsnap:
+            with self.assertRaises(ValueError):
+                search_and_screen_sources(ScreeningModel(), topic=TOPIC, plan=PLAN,
+                                          source_query_review=review, environ={"PATSNAP_API_KEY": "configured"})
+        search.assert_not_called()
+        patsnap.assert_not_called()
+
+    def test_worker_screen_forwards_valid_review_query(self):
+        candidates = merge_source_records([record(n) for n in range(1, 4)])
+        prior, _ = ScreeningModel().screen_sources(TOPIC, PLAN, candidates, "fast")
+        review = {"version": 1, "anchors": ["heart valve"],
+                  "queries": ['"heart valve" organoid calcification']}
+        job = {"stage": "P3", "task_id": "fixture-review", "payload": {
+            "topic": TOPIC, "plan": PLAN, "tier": "fast", "sources": candidates,
+            "search": {"queries": [], "errors": []}, "prior_screening": prior,
+            "source_query_review": review,
+        }}
+        with patch("research_sources.search_all", return_value={"query": review["queries"][0], "records": [], "errors": []}) as search:
+            _dispatch(ScreeningModel(), job, Path("."))
+        self.assertEqual([call.args[0] for call in search.call_args_list], review["queries"])
+
     def test_initial_candidate_cap_does_not_exclude_later_queries(self):
         initial = merge_search_results(
             [{"query": "first", "records": [record(n) for n in range(11, 24)]},
