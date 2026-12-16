@@ -2,6 +2,7 @@
 
 import unittest
 from copy import deepcopy
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -51,6 +52,87 @@ class ScreeningModel:
 
 
 class SupplementIntegrationTests(unittest.TestCase):
+    def test_real_task_fixture_has_explicit_plan_and_bounded_query_history(self):
+        fixture = json.loads((Path(__file__).parent / "fixtures" / "query_contract_leaf_area.json").read_text())
+        self.assertEqual(set(fixture["search_concepts"]), {"m1", "m2", "m3"})
+        self.assertEqual(len(fixture["historical_queries"]), 3)
+        self.assertEqual(len(fixture["supplement_queries"]), 2)
+        self.assertEqual(plan_supplemental_queries(
+            {"search_concepts": fixture["search_concepts"]}, fixture["topic"], fixture["historical_queries"]
+        ), [])
+
+    def test_reviewed_queries_are_bounded_anchor_matched_and_only_path_used(self):
+        review = {"reviewed_anchors": ["heart valve", "aortic valve"],
+                  "reviewed_queries": [
+                      '"heart valve" OR "aortic valve" organoid calcification',
+                      '"aortic valve" calcification three-dimensional model',
+                  ]}
+        queries = plan_supplemental_queries({}, TOPIC, [], **review)
+        self.assertEqual(queries, review["reviewed_queries"])
+        planner_query = '"heart valve" AND "calcification assay"'
+        self.assertEqual(plan_supplemental_queries({}, TOPIC, [],
+                                                   reviewed_anchors=["heart valve"],
+                                                   reviewed_queries=[planner_query]), [planner_query])
+        self.assertEqual(plan_supplemental_queries({}, TOPIC, [planner_query],
+                                                   reviewed_anchors=["heart valve"],
+                                                   reviewed_queries=[planner_query]), [])
+        with self.assertRaises(ValueError):
+            plan_supplemental_queries({}, TOPIC, [], reviewed_anchors=["heart valve"],
+                                      reviewed_queries=["calcification only"])
+
+    def test_single_core_initial_and_supplement_queries_keep_the_subject_anchor(self):
+        plan = {"search_concepts": {"core_terms": ["heart valve"],
+                                    "methods": ["calcification assay", "three-dimensional model"]}}
+        initial = plan_search_queries(plan, TOPIC)
+        extra = plan_supplemental_queries(plan, TOPIC, initial)
+        self.assertTrue(initial)
+        self.assertTrue(all('"heart valve"' in query for query in initial + extra))
+        self.assertFalse(any(query == "calcification assay" for query in initial + extra))
+
+    def test_core_only_plan_starts_with_its_anchor(self):
+        self.assertEqual(plan_search_queries({"search_concepts": {"core_terms": ["heart valve"]}}, TOPIC),
+                         ['"heart valve"'])
+
+    def test_unanchored_legacy_plan_reports_diagnostic_without_provider_or_supplement_screening(self):
+        candidates = merge_source_records([record(n) for n in range(1, 4)])
+        prior, _ = ScreeningModel().screen_sources(TOPIC, PLAN, candidates, "fast")
+        with patch("research_sources.search_all") as search:
+            workflow = ScreeningModel()
+            screening, usage, _, update = screen_sources_with_quality(
+                workflow, "中文主题", {"search_concepts": {"检测": ["Alizarin Red"]}}, candidates,
+                prior_screening=prior, queries=["历史查询"], environ={},
+            )
+        search.assert_not_called()
+        self.assertEqual(workflow.batches, [])
+        self.assertEqual(usage["total_tokens"], 0)
+        self.assertEqual(update["diagnostic"]["code"], "no_confirmed_query_anchors")
+        self.assertEqual(screening["retrieval_planning"], update["diagnostic"])
+
+    def test_reviewed_path_does_not_add_patsnap_queries(self):
+        candidates = merge_source_records([record(n) for n in range(1, 4)])
+        prior, _ = ScreeningModel().screen_sources(TOPIC, PLAN, candidates, "fast")
+        review = {"anchors": ["heart valve"],
+                  "queries": ['"heart valve" organoid calcification']}
+        with patch("research_sources.search_all", return_value={"query": review["queries"][0], "records": [], "errors": []}) as search, \
+             patch("research_sources.search_patsnap_literature") as patsnap:
+            screen_sources_with_quality(
+                ScreeningModel(), TOPIC, PLAN, candidates, prior_screening=prior,
+                queries=[], source_query_review=review, environ={"PATSNAP_API_KEY": "configured"},
+            )
+        self.assertEqual([call.args[0] for call in search.call_args_list], review["queries"])
+        patsnap.assert_not_called()
+
+    def test_invalid_review_fails_before_screening_or_provider_work(self):
+        candidates = merge_source_records([record(n) for n in range(1, 4)])
+        workflow = ScreeningModel()
+        with patch("research_sources.search_all") as search:
+            with self.assertRaises(ValueError):
+                screen_sources_with_quality(
+                    workflow, TOPIC, PLAN, candidates, source_query_review={"version": 2, "anchors": ["heart valve"], "queries": ["heart valve assay"]},
+                )
+        search.assert_not_called()
+        self.assertEqual(workflow.batches, [])
+
     def test_initial_candidate_cap_does_not_exclude_later_queries(self):
         initial = merge_search_results(
             [{"query": "first", "records": [record(n) for n in range(11, 24)]},

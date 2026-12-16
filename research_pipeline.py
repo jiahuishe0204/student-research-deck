@@ -26,6 +26,7 @@ def search_and_screen_sources(
     environ=None,
     search_fn=None,
     patsnap_search_fn=None,
+    source_query_review=None,
 ):
     """Run planned retrieval, source screening, enrichment, and quality gates.
 
@@ -85,6 +86,7 @@ def search_and_screen_sources(
         workflow, topic, plan, sources["records"], tier,
         queries=sources["queries"], supplement=supplement,
         search_fn=search_fn, patsnap_search_fn=patsnap_search_fn, environ=environ,
+        source_query_review=source_query_review,
     )
     sources["records"] = candidates
     if search_update:

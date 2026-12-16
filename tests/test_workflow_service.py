@@ -6,9 +6,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from workflow_service import WorkflowService
-from workflow_validation import P9_STORYLINE_OMITTED, validate_final
+from workflow_validation import P9_STORYLINE_OMITTED, validate_final, validate_plan
 from model_usage import ModelBudgetExceeded
 from preauth_budget import DailyBudgetExceeded
+from research_sources import validate_core_terms
 
 
 class FakeRouter:
@@ -22,6 +23,18 @@ class ProIntentRouter:
 
 
 class WorkflowServiceTests(unittest.TestCase):
+    def test_fresh_p2b_requires_short_core_anchor_but_legacy_plan_stays_valid(self):
+        with self.assertRaisesRegex(ValueError, "core_terms"):
+            validate_core_terms({"methods": ["assay"]}, required=True)
+        self.assertEqual(validate_core_terms({"core_terms": ["heart valve"]}, required=True), ["heart valve"])
+        legacy = {"research_scope": "scope", "exclusions": [],
+                  "questions": [{"question_id": "q1", "question": "q", "evidence_needs": []},
+                                {"question_id": "q2", "question": "q", "evidence_needs": []},
+                                {"question_id": "q3", "question": "q", "evidence_needs": []}],
+                  "search_concepts": {}, "source_plan": [], "selection_criteria": [],
+                  "stop_conditions": [], "report_outline": [], "ppt_story_arc": [], "risks": []}
+        self.assertIs(validate_plan(legacy), legacy)
+
     def test_create_intent_uses_confirmed_pre_auth_request_ceiling(self):
         service = WorkflowService("secret", ProIntentRouter(), "system", {"P1": "intent"})
         observed = {}

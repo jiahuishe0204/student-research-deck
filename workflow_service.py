@@ -13,7 +13,7 @@ from pathlib import Path
 from contracts import load_contract, validate_stage_output
 from model_client import deepseek_json
 from model_usage import ModelBudgetExceeded, ModelUsageLedger
-from research_sources import limit_screening_sources
+from research_sources import limit_screening_sources, validate_core_terms
 from report_citations import render_linked_report
 from reviewed_page_revisions import apply_reviewed_page_revisions
 from ppt_boundary_repair import repair_verified_pages
@@ -436,6 +436,8 @@ class WorkflowService:
                     if isinstance(item, dict) else item
                     for item in value["questions"]
                 ]
+            if isinstance(value, dict):
+                validate_core_terms(value.get("search_concepts"), required=True)
             return validate_stage_output("P2B", value)
 
         architecture, architecture_usage, _ = self.generate(

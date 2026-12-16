@@ -1,0 +1,15 @@
+{
+  "topic": "数字图像测量植物叶面积的准确性",
+  "search_concepts": {
+    "m1": ["leaf area measurement", "digital image analysis"],
+    "m2": ["leaf area meter", "image segmentation"],
+    "m3": ["reference measurement", "calibration protocol"]
+  },
+  "questions": [
+    {"question_id": "q1", "question": "数字图像方法如何测量叶面积？", "evidence_needs": ["研究设计与测量流程"]},
+    {"question_id": "q2", "question": "图像结果与参照方法如何比较？", "evidence_needs": ["误差、偏差与一致性指标"]},
+    {"question_id": "q3", "question": "方法在哪些条件下失效？", "evidence_needs": ["样本、光照与分割限制"]}
+  ],
+  "historical_queries": ["leaf area measurement", "digital image analysis", "leaf area meter"],
+  "supplement_queries": ["reference measurement", "calibration protocol"]
+}

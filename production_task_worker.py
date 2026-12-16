@@ -61,11 +61,14 @@ def _dispatch(workflow, job, root):
         workflow, payload["topic"], payload["plan"], payload["sources"], payload["tier"],
         queries=search.get("queries", []),
         prior_screening=payload.get("prior_screening"),
+        source_query_review=payload.get("source_query_review"),
     )
     data = {"screening": screening, "sources": sources}
     if supplement:
         data["retrieval"] = {"queries": supplement["queries"],
                              "errors": search.get("errors", []) + supplement["errors"]}
+        if supplement.get("diagnostic"):
+            data["retrieval"]["diagnostic"] = supplement["diagnostic"]
     return data, usage
 
 

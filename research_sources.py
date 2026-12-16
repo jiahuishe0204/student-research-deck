@@ -19,6 +19,32 @@ def _phrases(value):
     return []
 
 
+def validate_core_terms(search_concepts, *, required=False):
+    """Validate fresh planner anchors while leaving stored legacy plans loadable."""
+    if not isinstance(search_concepts, dict):
+        if required:
+            raise ValueError("新规划必须提供检索主体锚点")
+        return []
+    raw = search_concepts.get("core_terms")
+    if raw is None:
+        if required:
+            raise ValueError("新规划必须提供core_terms检索主体锚点")
+        return []
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 2:
+        raise ValueError("core_terms必须包含1—2个英文短语")
+    anchors = []
+    for item in raw:
+        if not isinstance(item, str) or not 3 <= len(item.strip()) <= 100:
+            raise ValueError("core_terms必须是简短英文短语")
+        phrase = " ".join(item.split())
+        if any(ord(char) < 32 for char in phrase) or not re.search(r"[A-Za-z]{3}", phrase):
+            raise ValueError("core_terms必须是英文研究锚点")
+        if re.search(r"\b(?:AND|OR|NOT)\b|[()]{1,2}", phrase, re.I):
+            raise ValueError("core_terms不能是长布尔检索式")
+        anchors.append(phrase)
+    return anchors
+
+
 def plan_search_queries(plan, fallback, *, supplement=False, limit=6):
     """Give each story group a search chance; keep a shared topic anchor."""
     groups = plan.get("search_concepts", {}) if isinstance(plan, dict) else {}
@@ -37,11 +63,21 @@ def plan_search_queries(plan, fallback, *, supplement=False, limit=6):
             if phrases:
                 detail = phrases[1] if supplement and len(phrases) > 1 else phrases[0]
                 queries.append('"%s" AND "%s" AND (%s)' % (core[0], core[1], detail))
+    elif len(core) == 1:
+        for name, terms in groups.items():
+            if name in ("core_terms", "patsnap_terms"):
+                continue
+            phrases = _phrases(terms)
+            if phrases:
+                detail = phrases[1] if supplement and len(phrases) > 1 else phrases[0]
+                queries.append('"%s" AND "%s"' % (core[0], detail))
     else:
         for terms in groups.values():
             phrases = _phrases(terms)
             if phrases:
                 queries.append(phrases[1] if supplement and len(phrases) > 1 else phrases[0])
+    if len(core) == 1 and not queries:
+        queries.append('"%s"' % core[0])
     return list(dict.fromkeys(queries))[:limit] or [fallback]
 
 
@@ -67,22 +103,69 @@ def _query_key(query):
     return " ".join(query.casefold().split())
 
 
-def plan_supplemental_queries(plan, topic, previous_queries):
+def _reviewed_anchor_phrases(reviewed_anchors):
+    if not isinstance(reviewed_anchors, (list, tuple)):
+        return []
+    anchors = []
+    for item in reviewed_anchors[:2]:
+        phrases = _phrases(item)
+        if len(phrases) != 1 or re.search(r"\b(?:AND|OR|NOT)\b|[()]{1,2}", phrases[0], re.I):
+            continue
+        anchors.append(phrases[0])
+    return anchors
+
+
+def _reviewed_query_contract(source_query_review):
+    if not isinstance(source_query_review, dict):
+        raise ValueError("审核检索约束必须是对象")
+    if "version" in source_query_review and (type(source_query_review["version"]) is not int or source_query_review["version"] != 1):
+        raise ValueError("审核检索约束版本无效")
+    anchors = _reviewed_anchor_phrases(source_query_review.get("anchors"))
+    raw_queries = source_query_review.get("queries")
+    if not anchors or not isinstance(raw_queries, list) or not 1 <= len(raw_queries) <= 2:
+        raise ValueError("审核检索约束必须包含1—2个英文锚点匹配查询")
+    queries = []
+    for raw in raw_queries:
+        if not isinstance(raw, str) or not 3 <= len(raw.strip()) <= 240:
+            raise ValueError("审核检索式长度无效")
+        if any(ord(char) < 32 for char in raw):
+            raise ValueError("审核检索式不能包含控制字符")
+        query = " ".join(raw.split())
+        if not re.search(r"[A-Za-z]{3}", query):
+            raise ValueError("审核检索式必须包含英文词")
+        if not any(re.search(r"(?<![A-Za-z])" + r"\s+".join(map(re.escape, anchor.split())) + r"(?![A-Za-z])", query, re.I) for anchor in anchors):
+            raise ValueError("审核检索式必须逐词匹配至少一个审核锚点")
+        queries.append(query)
+    return anchors, list(dict.fromkeys(queries))
+
+
+def plan_supplemental_queries(plan, topic, previous_queries, *, reviewed_anchors=None, reviewed_queries=None):
     """Use at most two new queries and keep an anchor from the approved topic."""
     used = {_query_key(query) for query in previous_queries if isinstance(query, str)}
+    if reviewed_queries is not None:
+        _, reviewed = _reviewed_query_contract({"anchors": reviewed_anchors, "queries": reviewed_queries})
+        return [query for query in reviewed if _query_key(query) not in used]
     used.update(map(_query_key, plan_search_queries(plan, topic)))
     alternate = plan_search_queries(plan, topic, supplement=True, limit=6)
     groups = plan.get("search_concepts", {})
     core = _phrases(groups.get("core_terms", [])) if isinstance(groups, dict) else []
+    anchors = core[:2] or _reviewed_anchor_phrases(reviewed_anchors)
+    if not anchors:
+        return []
     if len(core) >= 2:
         details = [_phrases(terms) for name, terms in groups.items()
                    if name not in ("core_terms", "patsnap_terms")]
         broadened = ['"%s" AND "%s"' % (core[0], terms[0]) for terms in details if terms]
         broadened += ['"%s" AND "%s"' % (core[0], term) for term in core[1:3]]
     else:
-        broadened = []
+        details = [_phrases(terms) for name, terms in groups.items()
+                   if name not in ("core_terms", "patsnap_terms")]
+        broadened = ['"%s" AND "%s"' % (anchors[0], terms[0]) for terms in details if terms]
     queries = []
-    for query in alternate[:1] + broadened + alternate[1:]:
+    candidates = broadened + alternate if len(core) < 2 else alternate[:1] + broadened + alternate[1:]
+    for query in candidates:
+        if anchors and not any(re.search(r"(?<![A-Za-z])" + r"\s+".join(map(re.escape, anchor.split())) + r"(?![A-Za-z])", query, re.I) for anchor in anchors):
+            continue
         key = _query_key(query)
         if key not in used:
             queries.append(query)
@@ -181,11 +264,15 @@ def _preserve_screened_source_ids(before, merged):
 
 def screen_sources_with_quality(workflow, topic, plan, candidates, tier="fast", queries=None, *,
                                 supplement=True, search_fn=None, patsnap_search_fn=None, environ=None,
-                                prior_screening=None):
+                                prior_screening=None, source_query_review=None):
     """Run the same screening, enrichment and supplement policy in local and cloud paths."""
     search_fn = search_fn or search_all
     patsnap_search_fn = patsnap_search_fn or search_patsnap_literature
     environ = os.environ if environ is None else environ
+    validated_review = None
+    if source_query_review is not None:
+        anchors, reviewed = _reviewed_query_contract(source_query_review)
+        validated_review = {"anchors": anchors, "queries": reviewed}
     if not isinstance(candidates, list):
         raise ValueError("候选资料必须是列表")
     if prior_screening is not None:
@@ -208,11 +295,26 @@ def screen_sources_with_quality(workflow, topic, plan, candidates, tier="fast", 
     search_update = None
     if supplement and not quality["passed"]:
         previous_queries = list(queries or [])
-        extra_queries = plan_supplemental_queries(plan, topic, previous_queries)
+        review = validated_review or {}
+        extra_queries = plan_supplemental_queries(
+            plan, topic, previous_queries,
+            reviewed_anchors=review.get("anchors"),
+            reviewed_queries=review.get("queries") if review else None,
+        )
+        if not extra_queries:
+            diagnostic = {"code": "no_confirmed_query_anchors",
+                          "message": "未找到可确认的研究主体锚点，未发起补搜。"}
+            output["retrieval_planning"] = diagnostic
+            output["quality_gate"] = quality
+            output["full_text_enrichment"] = enrichment
+            return output, usage, candidates, {
+                "topic": topic, "records": candidates, "queries": previous_queries,
+                "errors": [], "diagnostic": diagnostic,
+            }
         if extra_queries:
             extra_results = [search_fn(item, per_source=4, include_patsnap=False)
                              for item in extra_queries]
-            if environ.get("PATSNAP_API_KEY", "").strip():
+            if source_query_review is None and environ.get("PATSNAP_API_KEY", "").strip():
                 known = set(map(_query_key, previous_queries))
                 known.update(_query_key("Patsnap: " + query) for query in plan_patsnap_queries(plan, topic))
                 for patsnap_query in plan_patsnap_queries(plan, topic, supplement=True, limit=1):
